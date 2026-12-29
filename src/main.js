@@ -3145,8 +3145,14 @@ function bindGlobalEvents() {
         );
       });
 
-      // Keep comic archive & PDF files for on-demand catalog
-      const comicFiles = files.filter((f) => /\.(cbz|cbr|zip|rar|pdf)$/i.test(f.name) || (f.mimeType || '').includes('pdf'));
+      // Keep comic archive, PDF, and Google Drive file shortcuts for on-demand catalog
+      const comicFiles = files.filter(
+        (f) =>
+          /\.(cbz|cbr|zip|rar|pdf)$/i.test(f.name) ||
+          (f.mimeType || '').includes('pdf') ||
+          f.isShortcut ||
+          f.mimeType === 'application/vnd.google-apps.shortcut'
+      );
       if (comicFiles.length === 0) {
         setImportProgress(false);
         showToast(`Nenhuma HQ (.CBR, .CBZ, .ZIP ou .PDF) encontrada em "${folderPath}".`, 5000);

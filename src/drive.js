@@ -70,11 +70,15 @@ export async function listPublicDriveFolder(folderId, resourceKey = '') {
  */
 export async function collectPublicDriveFolderRecursive(folderId, basePath = '', resourceKey = '', onProgress = () => {}) {
   const collected = [];
-  const queue = [{ id: folderId, path: basePath, resourceKey }];
+  const seenFiles = new Set();
+  const visitedFolders = new Set();
+  const queue = [{ id: folderId, path: basePath, resourceKey, isRoot: true }];
   let foldersVisited = 0;
 
   while (queue.length > 0) {
     const current = queue.shift();
+    if (visitedFolders.has(current.id)) continue;
+    visitedFolders.add(current.id);
     foldersVisited++;
     onProgress({
       foldersVisited,
@@ -82,14 +86,29 @@ export async function collectPublicDriveFolderRecursive(folderId, basePath = '',
       currentPath: current.path || 'Pasta selecionada'
     });
 
-    const { folderName, items } = await listPublicDriveFolder(current.id, current.resourceKey);
+    let folderName = '';
+    let items = [];
+    try {
+      const res = await listPublicDriveFolder(current.id, current.resourceKey);
+      folderName = res.folderName || '';
+      items = res.items || [];
+    } catch (err) {
+      // Only abort if the very root folder fails; skip broken/private external shortcut subfolders gracefully!
+      if (current.isRoot) throw err;
+      console.warn('Pulando subpasta inacessível do Drive:', current.path, err?.message);
+      continue;
+    }
+
     const effectivePath = current.path || folderName || 'Google Drive';
 
-    for (const child of items || []) {
+    for (const child of items) {
       const relPath = effectivePath ? `${effectivePath}/${child.name}` : child.name;
       if (child.isFolder) {
-        queue.push({ id: child.id, path: relPath, resourceKey: child.resourceKey || '' });
-      } else {
+        if (!visitedFolders.has(child.id)) {
+          queue.push({ id: child.id, path: relPath, resourceKey: child.resourceKey || '', isRoot: false });
+        }
+      } else if (!seenFiles.has(child.id)) {
+        seenFiles.add(child.id);
         collected.push({ ...child, relativePath: relPath });
       }
     }
