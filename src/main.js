@@ -1,15 +1,12 @@
 import './style.css';
 import { detectArchiveFormat, extractRarEntries } from './cbr.js';
 import {
-  getSavedDriveConfig,
-  saveDriveConfig,
-  isDriveSignedIn,
-  signOutDrive,
-  extractDriveFolderId,
-  signInWithGoogleDrive,
-  listDriveFolder,
-  collectDriveFolderFilesRecursive,
-  downloadDriveFileAsEntry
+  getSavedDriveLink,
+  saveDriveLink,
+  parseDriveLink,
+  listPublicDriveFolder,
+  collectPublicDriveFolderRecursive,
+  downloadPublicDriveFile
 } from './drive.js';
 
 /* =========================================================================
@@ -2728,77 +2725,60 @@ function bindGlobalEvents() {
     e.target.value = '';
   });
 
-  // Google Drive Cloud Browser Wiring
+  // Zero-Config Google Drive Link Explorer Wiring
   const driveState = {
-    currentFolderId: 'root',
-    currentFolderName: 'Meu Drive',
-    sharedWithMe: false,
-    breadcrumbs: [],
-    activeApiKey: ''
+    currentFolderId: '',
+    currentFolderName: 'Google Drive',
+    currentResourceKey: '',
+    breadcrumbs: []
   };
 
-  const savedDrive = getSavedDriveConfig();
-  const gdriveClientInput = document.getElementById('gdriveClientIdInput');
-  const gdriveApiKeyInput = document.getElementById('gdriveApiKeyInput');
-  const gdriveOriginText = document.getElementById('gdriveOriginText');
-  if (gdriveClientInput) gdriveClientInput.value = savedDrive.clientId;
-  if (gdriveApiKeyInput) gdriveApiKeyInput.value = savedDrive.apiKey;
-  if (gdriveOriginText) gdriveOriginText.textContent = window.location.origin;
+  const gdriveLinkInput = document.getElementById('gdriveFolderLinkInput');
+  if (gdriveLinkInput) gdriveLinkInput.value = getSavedDriveLink();
 
-  document.getElementById('copyOriginBtn')?.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(window.location.origin);
-      showToast(`Copiado: ${window.location.origin}`);
-    } catch {
-      showToast(window.location.origin);
-    }
-  });
-
-  async function renderDriveFolder(folderId, folderName, { sharedWithMe = false, resetTrail = false } = {}) {
+  async function renderDriveFolder(folderId, folderName = '', { resourceKey = '', resetTrail = false } = {}) {
     const explorer = document.getElementById('gdriveExplorer');
     const listEl = document.getElementById('gdriveList');
     const crumbsEl = document.getElementById('gdriveBreadcrumbs');
     explorer.classList.remove('hidden');
-    listEl.innerHTML = `<div class="p-6 text-center text-xs text-[var(--muted-foreground)]">Carregando pastas e HQs do Google Drive...</div>`;
-
-    driveState.currentFolderId = folderId;
-    driveState.currentFolderName = folderName;
-    driveState.sharedWithMe = sharedWithMe;
-
-    if (resetTrail) {
-      driveState.breadcrumbs = [{ id: folderId, name: folderName, sharedWithMe }];
-    } else {
-      const idx = driveState.breadcrumbs.findIndex((b) => b.id === folderId && b.sharedWithMe === sharedWithMe);
-      if (idx >= 0) driveState.breadcrumbs = driveState.breadcrumbs.slice(0, idx + 1);
-      else driveState.breadcrumbs.push({ id: folderId, name: folderName, sharedWithMe });
-    }
-
-    crumbsEl.innerHTML = driveState.breadcrumbs
-      .map(
-        (b, i) => `
-        <span class="opacity-50">/</span>
-        <button data-drive-crumb="${i}" class="hover:text-[var(--foreground)] cursor-pointer truncate max-w-[120px] ${
-          i === driveState.breadcrumbs.length - 1 ? 'text-[var(--foreground)] font-semibold' : ''
-        }">${escapeHtml(b.name)}</button>
-      `
-      )
-      .join('');
-
-    crumbsEl.querySelectorAll('[data-drive-crumb]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = driveState.breadcrumbs[parseInt(btn.dataset.driveCrumb, 10)];
-        if (target) renderDriveFolder(target.id, target.name, { sharedWithMe: target.sharedWithMe });
-      });
-    });
+    listEl.innerHTML = `<div class="p-6 text-center text-xs text-[var(--muted-foreground)]">Buscando pastas e HQs no Google Drive...</div>`;
 
     try {
-      const items = await listDriveFolder(folderId, {
-        sharedWithMe,
-        apiKey: driveState.activeApiKey
+      const { folderName: remoteName, items } = await listPublicDriveFolder(folderId, resourceKey);
+      const resolvedName = folderName || remoteName || 'Pasta do Drive';
+
+      driveState.currentFolderId = folderId;
+      driveState.currentFolderName = resolvedName;
+      driveState.currentResourceKey = resourceKey;
+
+      if (resetTrail) {
+        driveState.breadcrumbs = [{ id: folderId, name: resolvedName, resourceKey }];
+      } else {
+        const idx = driveState.breadcrumbs.findIndex((b) => b.id === folderId);
+        if (idx >= 0) driveState.breadcrumbs = driveState.breadcrumbs.slice(0, idx + 1);
+        else driveState.breadcrumbs.push({ id: folderId, name: resolvedName, resourceKey });
+      }
+
+      crumbsEl.innerHTML = driveState.breadcrumbs
+        .map(
+          (b, i) => `
+          ${i > 0 ? '<span class="opacity-50">/</span>' : ''}
+          <button data-drive-crumb="${i}" class="px-2 py-1 rounded-lg hover:bg-[var(--secondary)] cursor-pointer truncate max-w-[160px] ${
+            i === driveState.breadcrumbs.length - 1 ? 'text-[var(--foreground)] font-bold bg-[var(--secondary)]' : ''
+          }">${escapeHtml(b.name)}</button>
+        `
+        )
+        .join('');
+
+      crumbsEl.querySelectorAll('[data-drive-crumb]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = driveState.breadcrumbs[parseInt(btn.dataset.driveCrumb, 10)];
+          if (target) renderDriveFolder(target.id, target.name, { resourceKey: target.resourceKey });
+        });
       });
 
-      if (items.length === 0) {
-        listEl.innerHTML = `<div class="p-6 text-center text-xs text-[var(--muted-foreground)]">Nenhuma pasta ou HQ (.CBR, .CBZ, .PDF, imagens) encontrada aqui.</div>`;
+      if (!items || items.length === 0) {
+        listEl.innerHTML = `<div class="p-6 text-center text-xs text-[var(--muted-foreground)]">Nenhuma pasta ou HQ (.CBR, .CBZ, .PDF, imagens) encontrada nesta pasta.</div>`;
         return;
       }
 
@@ -2807,11 +2787,11 @@ function bindGlobalEvents() {
           item.isFolder
             ? `
           <div class="px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--card)] transition">
-            <button data-drive-open-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" class="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer">
+            <button data-drive-open-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" data-drive-rk="${escapeHtml(item.resourceKey || '')}" class="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer">
               <svg class="w-4 h-4 text-[var(--primary)] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
-              <span class="text-xs font-semibold truncate">${escapeHtml(item.name)}</span>
+              <span class="text-xs font-semibold truncate">${escapeHtml(item.displayName || item.name)}</span>
             </button>
-            <button data-drive-import-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" class="px-2.5 py-1 rounded-lg bg-[var(--secondary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold transition cursor-pointer shrink-0">
+            <button data-drive-import-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" data-drive-rk="${escapeHtml(item.resourceKey || '')}" class="px-2.5 py-1 rounded-lg bg-[var(--secondary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold transition cursor-pointer shrink-0">
               Importar pasta
             </button>
           </div>
@@ -2820,8 +2800,7 @@ function bindGlobalEvents() {
           <div class="px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--card)] transition">
             <div class="flex items-center gap-2.5 flex-1 min-w-0">
               <svg class="w-4 h-4 text-[var(--muted-foreground)] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
-              <span class="text-xs truncate">${escapeHtml(item.name)}</span>
-              ${item.size ? `<span class="text-xs text-[var(--muted-foreground)] shrink-0">${formatBytes(item.size)}</span>` : ''}
+              <span class="text-xs truncate">${escapeHtml(item.displayName || item.name)}</span>
             </div>
             <button data-drive-import-file="${escapeHtml(item.id)}" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
               Importar
@@ -2833,13 +2812,15 @@ function bindGlobalEvents() {
 
       listEl.querySelectorAll('[data-drive-open-folder]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          renderDriveFolder(btn.dataset.driveOpenFolder, btn.dataset.driveName);
+          renderDriveFolder(btn.dataset.driveOpenFolder, btn.dataset.driveName, { resourceKey: btn.dataset.driveRk || '' });
         });
       });
 
       listEl.querySelectorAll('[data-drive-import-folder]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          importDriveFolderRecursive(btn.dataset.driveImportFolder, btn.dataset.driveName);
+          const pathPrefix = driveState.breadcrumbs.map((b) => b.name).join('/');
+          const fullFolderPath = pathPrefix ? `${pathPrefix}/${btn.dataset.driveName}` : btn.dataset.driveName;
+          importDriveFolderRecursive(btn.dataset.driveImportFolder, fullFolderPath, btn.dataset.driveRk || '');
         });
       });
 
@@ -2851,40 +2832,37 @@ function bindGlobalEvents() {
           setImportProgress(true, `Baixando ${item.name} do Google Drive...`, 15);
           try {
             const pathPrefix = driveState.breadcrumbs.map((b) => b.name).join('/');
-            const entry = await downloadDriveFileAsEntry(
-              { ...item, relativePath: pathPrefix ? `${pathPrefix}/${item.name}` : item.name },
-              { apiKey: driveState.activeApiKey }
-            );
+            const entry = await downloadPublicDriveFile({
+              ...item,
+              relativePath: pathPrefix ? `${pathPrefix}/${item.name}` : item.name
+            });
             await importComicFiles([entry]);
           } catch (err) {
             setImportProgress(false);
-            showToast(`Erro no Google Drive: ${err.message}`, 4500);
+            showToast(`Erro no Google Drive: ${err.message}`, 5000);
           }
         });
       });
     } catch (err) {
-      listEl.innerHTML = `<div class="p-5 text-xs text-[var(--error)]">${escapeHtml(err.message)}</div>`;
+      listEl.innerHTML = `<div class="p-5 text-xs text-[var(--error)] leading-relaxed">${escapeHtml(err.message)}</div>`;
     }
   }
 
-  async function importDriveFolderRecursive(folderId, folderName) {
+  async function importDriveFolderRecursive(folderId, folderPath, resourceKey = '') {
     closeImportModal();
-    setImportProgress(true, `Buscando HQs em "${folderName}" e todas as subpastas no Google Drive...`, 5);
+    setImportProgress(true, `Buscando HQs em "${folderPath}" e todas as subpastas no Google Drive...`, 5);
     try {
-      const files = await collectDriveFolderFilesRecursive(folderId, folderName, {
-        apiKey: driveState.activeApiKey,
-        onProgress: ({ foldersVisited, filesFound, currentPath }) => {
-          setImportProgress(
-            true,
-            `Escaneando Google Drive: ${foldersVisited} pastas, ${filesFound} HQs encontradas (${currentPath})...`,
-            12
-          );
-        }
+      const files = await collectPublicDriveFolderRecursive(folderId, folderPath, resourceKey, ({ foldersVisited, filesFound, currentPath }) => {
+        setImportProgress(
+          true,
+          `Escaneando Google Drive: ${foldersVisited} pastas, ${filesFound} HQs encontradas (${currentPath})...`,
+          12
+        );
       });
 
       if (files.length === 0) {
         setImportProgress(false);
-        showToast(`Nenhuma HQ (.CBR, .CBZ, .PDF ou imagens) encontrada em "${folderName}".`, 5000);
+        showToast(`Nenhuma HQ (.CBR, .CBZ, .PDF ou imagens) encontrada em "${folderPath}".`, 5000);
         return;
       }
 
@@ -2896,7 +2874,7 @@ function bindGlobalEvents() {
           15 + (i / files.length) * 55
         );
         try {
-          const entry = await downloadDriveFileAsEntry(files[i], { apiKey: driveState.activeApiKey });
+          const entry = await downloadPublicDriveFile(files[i]);
           downloaded.push(entry);
         } catch (err) {
           console.error('Erro ao baixar do Drive:', files[i].name, err);
@@ -2907,60 +2885,49 @@ function bindGlobalEvents() {
         await importComicFiles(downloaded);
       } else {
         setImportProgress(false);
-        showToast('Não foi possível baixar os arquivos do Google Drive.', 4500);
+        showToast('Não foi possível baixar os arquivos do Google Drive. Verifique se a pasta está como "Qualquer pessoa com o link".', 5500);
       }
     } catch (err) {
       setImportProgress(false);
-      showToast(`Erro ao ler pasta do Google Drive: ${err.message}`, 5000);
+      showToast(`Erro ao ler pasta do Google Drive: ${err.message}`, 5500);
     }
   }
 
-  document.getElementById('gdriveConnectBtn')?.addEventListener('click', async () => {
-    const clientId = gdriveClientInput.value.trim();
-    saveDriveConfig({ clientId, apiKey: gdriveApiKeyInput.value.trim() });
-    try {
-      await signInWithGoogleDrive(clientId);
-      driveState.activeApiKey = '';
-      document.getElementById('gdriveSignOutBtn').classList.remove('hidden');
-      showToast('Google Drive conectado! Navegue pelas suas pastas.');
-      renderDriveFolder('root', 'Meu Drive', { resetTrail: true });
-    } catch (err) {
-      showToast(`Erro ao conectar Google Drive: ${err.message}`, 5000);
-    }
-  });
-
-  document.getElementById('gdriveSignOutBtn')?.addEventListener('click', () => {
-    signOutDrive();
-    document.getElementById('gdriveSignOutBtn').classList.add('hidden');
-    document.getElementById('gdriveExplorer').classList.add('hidden');
-    showToast('Conta Google Drive desconectada.');
-  });
-
-  document.getElementById('gdriveOpenLinkBtn')?.addEventListener('click', () => {
-    const linkVal = document.getElementById('gdriveFolderLinkInput').value.trim();
-    const apiKey = gdriveApiKeyInput.value.trim();
-    saveDriveConfig({ clientId: gdriveClientInput.value.trim(), apiKey });
-    const folderId = extractDriveFolderId(linkVal);
-    if (!folderId) {
-      showToast('Cole um link válido de pasta do Google Drive (ex.: drive.google.com/drive/folders/...).', 4500);
+  const openFromDriveLink = async () => {
+    const linkVal = (gdriveLinkInput?.value || '').trim();
+    const parsed = parseDriveLink(linkVal);
+    if (!parsed) {
+      showToast('Cole um link válido do Google Drive (ex.: https://drive.google.com/drive/folders/...).', 4500);
       return;
     }
-    driveState.activeApiKey = isDriveSignedIn() ? '' : apiKey;
-    renderDriveFolder(folderId, 'Pasta do Drive', { resetTrail: true });
+    saveDriveLink(linkVal);
+    if (parsed.kind === 'file') {
+      closeImportModal();
+      setImportProgress(true, 'Baixando HQ do Google Drive...', 15);
+      try {
+        const entry = await downloadPublicDriveFile({ id: parsed.id, resourceKey: parsed.resourceKey, name: 'hq-drive.cbz' });
+        await importComicFiles([entry]);
+      } catch (err) {
+        setImportProgress(false);
+        showToast(`Erro no Google Drive: ${err.message}`, 5500);
+      }
+    } else {
+      renderDriveFolder(parsed.id, '', { resourceKey: parsed.resourceKey, resetTrail: true });
+    }
+  };
+
+  document.getElementById('gdriveOpenLinkBtn')?.addEventListener('click', openFromDriveLink);
+  gdriveLinkInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      openFromDriveLink();
+    }
   });
 
-  document.getElementById('gdriveRootBtn')?.addEventListener('click', () => {
-    renderDriveFolder('root', 'Meu Drive', { resetTrail: true });
-  });
-  document.getElementById('gdriveSharedBtn')?.addEventListener('click', () => {
-    renderDriveFolder('shared', 'Compartilhados', { sharedWithMe: true, resetTrail: true });
-  });
   document.getElementById('gdriveImportCurrentFolderBtn')?.addEventListener('click', () => {
-    if (driveState.sharedWithMe) {
-      showToast('Abra uma pasta específica dentro de Compartilhados antes de importar.', 4000);
-      return;
-    }
-    importDriveFolderRecursive(driveState.currentFolderId, driveState.currentFolderName);
+    if (!driveState.currentFolderId) return;
+    const fullPath = driveState.breadcrumbs.map((b) => b.name).join('/') || driveState.currentFolderName;
+    importDriveFolderRecursive(driveState.currentFolderId, fullPath, driveState.currentResourceKey);
   });
 
   // Recursive Drag & Drop anywhere (supports dropping nested folders!)

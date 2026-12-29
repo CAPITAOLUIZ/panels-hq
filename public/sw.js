@@ -1,4 +1,4 @@
-const CACHE_NAME = 'panels-hq-v2';
+const CACHE_NAME = 'panels-hq-v3';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -29,6 +29,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
 
   // Network-first for navigation requests so updates roll out cleanly, with offline fallback
   if (req.mode === 'navigate') {

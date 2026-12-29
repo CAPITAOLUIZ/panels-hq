@@ -280,70 +280,34 @@
         </div>
       </div>
 
-      <!-- Tab 2: Google Drive Cloud Browser -->
+      <!-- Tab 2: Google Drive Cloud Browser (Zero-Config!) -->
       <div id="importTabGdrive" class="hidden p-5 space-y-4 overflow-y-auto">
-        <!-- Connection / Config Bar -->
-        <div id="gdriveConnectBox" class="space-y-3">
-          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div class="text-sm font-bold">Conectar ao Google Drive na Nuvem</div>
-                <div class="text-xs text-[var(--muted-foreground)]">Navegue pelas suas pastas e importe HQs (incluindo subpastas) direto do Drive.</div>
-              </div>
-              <button id="gdriveSignOutBtn" class="hidden px-3 py-1.5 rounded-lg bg-[var(--secondary)] text-xs font-semibold hover:bg-[var(--accent)] cursor-pointer">
-                Desconectar
-              </button>
-            </div>
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-3">
+          <div>
+            <div class="text-sm font-bold">Importar direto do Google Drive (sem criar conta Cloud!)</div>
+            <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Basta colar o link da sua pasta (ou arquivo) do Google Drive para navegar nas subpastas e importar suas HQs.</div>
+          </div>
 
-            <div id="gdriveAuthForm" class="space-y-2.5">
-              <div>
-                <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Google OAuth Client ID (para suas pastas privadas no Drive)</label>
-                <div class="flex gap-2">
-                  <input id="gdriveClientIdInput" type="text" placeholder="123456789-xxxx.apps.googleusercontent.com" class="flex-1 min-w-0 px-3 py-2 text-xs rounded-xl bg-[var(--card)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
-                  <button id="gdriveConnectBtn" class="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
-                    Conectar Drive
-                  </button>
-                </div>
-              </div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="gdriveFolderLinkInput" type="url" placeholder="Cole aqui o link: https://drive.google.com/drive/folders/..." class="flex-1 min-w-0 px-3.5 py-2.5 text-sm rounded-xl bg-[var(--card)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+            <button id="gdriveOpenLinkBtn" class="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold hover:opacity-90 cursor-pointer shrink-0">
+              Buscar no Drive
+            </button>
+          </div>
 
-              <div class="pt-2 border-t border-[var(--border)] space-y-2">
-                <label class="block text-xs font-medium text-[var(--muted-foreground)]">Ou abrir pasta compartilhada por link (opcional: cole link + API Key)</label>
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <input id="gdriveFolderLinkInput" type="text" placeholder="Link da pasta (drive.google.com/drive/folders/...)" class="px-3 py-2 text-xs rounded-xl bg-[var(--card)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
-                  <div class="flex gap-2">
-                    <input id="gdriveApiKeyInput" type="text" placeholder="Google API Key (se não logar)" class="flex-1 min-w-0 px-3 py-2 text-xs rounded-xl bg-[var(--card)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
-                    <button id="gdriveOpenLinkBtn" class="px-3.5 py-2 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] text-xs font-semibold cursor-pointer shrink-0">
-                      Abrir Pasta
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <details class="text-xs text-[var(--muted-foreground)] pt-1">
-                <summary class="cursor-pointer font-semibold text-[var(--primary)] hover:underline">Como criar o Client ID gratuito em 2 minutos</summary>
-                <ol class="list-decimal list-inside space-y-1 mt-2 pl-1">
-                  <li>Acesse <code>console.cloud.google.com</code> → crie ou escolha um projeto → ative a <strong>Google Drive API</strong>.</li>
-                  <li>Vá em <strong>APIs e Serviços → Credenciais → Criar Credenciais → ID do cliente OAuth</strong> (tipo: <em>Aplicativo da Web</em>).</li>
-                  <li>Em <strong>Origens JavaScript autorizadas</strong>, adicione exatamente: <code id="gdriveOriginText">https://panels-hq.vercel.app</code> (clique abaixo para copiar).</li>
-                  <li>Cole o Client ID acima — ele fica salvo no seu navegador.</li>
-                </ol>
-                <button id="copyOriginBtn" type="button" class="mt-2 px-2.5 py-1 rounded-lg bg-[var(--secondary)] text-[var(--foreground)] font-semibold cursor-pointer">
-                  Copiar origem atual
-                </button>
-              </details>
-            </div>
+          <div class="rounded-xl bg-[var(--secondary)]/60 p-3 text-xs text-[var(--muted-foreground)] space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">Como pegar o link em 10 segundos:</div>
+            <div>1. No Google Drive, clique na pasta das suas HQs → <strong>Compartilhar</strong>.</div>
+            <div>2. Em <strong>Acesso geral</strong>, mude para <strong>Qualquer pessoa com o link (Leitor)</strong>.</div>
+            <div>3. Clique em <strong>Copiar link</strong> e cole acima. Depois que importar, você pode voltar a pasta para <em>Restrito</em> se quiser!</div>
           </div>
         </div>
 
         <!-- Interactive Google Drive Folder Explorer -->
         <div id="gdriveExplorer" class="hidden space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 text-xs overflow-x-auto no-scrollbar">
-              <button id="gdriveRootBtn" class="px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] font-semibold cursor-pointer">Meu Drive</button>
-              <button id="gdriveSharedBtn" class="px-2.5 py-1.5 rounded-lg bg-[var(--secondary)] font-semibold cursor-pointer">Compartilhados</button>
-              <div id="gdriveBreadcrumbs" class="flex items-center gap-1 text-[var(--muted-foreground)]"></div>
-            </div>
-            <button id="gdriveImportCurrentFolderBtn" class="px-3.5 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
+            <div id="gdriveBreadcrumbs" class="flex items-center gap-1.5 text-xs overflow-x-auto no-scrollbar text-[var(--muted-foreground)]"></div>
+            <button id="gdriveImportCurrentFolderBtn" class="px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
               Importar Pasta Atual (c/ Subpastas)
             </button>
           </div>
