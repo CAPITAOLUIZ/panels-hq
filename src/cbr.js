@@ -17,7 +17,7 @@ async function getUnrarWasmBinary() {
  * files still open seamlessly.
  */
 export function detectArchiveFormat(arrayBuffer, fileName = '') {
-  const bytes = new Uint8Array(arrayBuffer, 0, Math.min(8, arrayBuffer.byteLength));
+  const bytes = new Uint8Array(arrayBuffer, 0, Math.min(1024, arrayBuffer.byteLength));
   // ZIP: PK\x03\x04 or PK\x05\x06 or PK\x07\x08
   if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07)) {
     return 'zip';
@@ -26,14 +26,21 @@ export function detectArchiveFormat(arrayBuffer, fileName = '') {
   if (bytes.length >= 4 && bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) {
     return 'rar';
   }
-  // PDF: %PDF
-  if (bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+  // PDF: %PDF- anywhere in first 1024 bytes
+  const head = new TextDecoder('latin1').decode(bytes);
+  if (head.includes('%PDF-')) {
     return 'pdf';
+  }
+  // Detect accidental HTML error/login page returned instead of binary comic
+  const trimmedHead = head.trimStart().toLowerCase();
+  if (trimmedHead.startsWith('<!doctype html') || trimmedHead.startsWith('<html')) {
+    return 'html';
   }
   const lower = (fileName || '').toLowerCase();
   if (lower.endsWith('.cbr') || lower.endsWith('.rar')) return 'rar';
   if (lower.endsWith('.pdf')) return 'pdf';
-  return 'zip';
+  if (lower.endsWith('.cbz') || lower.endsWith('.zip')) return 'zip';
+  return 'unknown';
 }
 
 /**

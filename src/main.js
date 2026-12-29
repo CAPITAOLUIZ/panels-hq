@@ -1,5 +1,6 @@
 import './style.css';
 import { detectArchiveFormat, extractRarEntries } from './cbr.js';
+import { loadPdfDocument, renderPdfPageToBlobUrl, extractPdfCoverAndPageCount } from './pdf.js';
 import { lookupCanonicalArc } from './chronology.js';
 import {
   getSavedDriveLink,
@@ -825,6 +826,10 @@ const state = {
     pageIndex: 0,
     pageUrls: [],
     pdfUrl: null,
+    pdfDoc: null,
+    pdfRenderPromises: new Map(),
+    pdfObserver: null,
+    renderToken: 0,
     mode: 'single',
     dir: 'ltr',
     bg: 'black',
@@ -1175,6 +1180,9 @@ async function importComicFiles(fileOrEntries) {
       archiveAndPdfEntries.push(item);
     } else if (/\.(jpg|jpeg|png|webp|gif|avif)$/i.test(lower)) {
       imageEntries.push(item);
+    } else if (!/\.(txt|docx?|xlsx?|pptx?|mp4|mkv|avi|mov|mp3|wav|epub|mobi|html?|url|lnk|json|xml|nfo|db|ini)$/i.test(lower)) {
+      // Allow extensionless files from Google Drive (e.g. "02.Capitão América-Sam Wilson") to be checked by magic bytes!
+      archiveAndPdfEntries.push(item);
     }
   }
 
@@ -1197,14 +1205,20 @@ async function importComicFiles(fileOrEntries) {
     try {
       const buf = await file.arrayBuffer();
       const format = detectArchiveFormat(buf, file.name);
+      if (format === 'html') {
+        throw new Error('O Google Drive retornou uma página HTML em vez do arquivo da HQ (verifique se está compartilhado).');
+      }
+      if (format === 'unknown') {
+        continue;
+      }
       if (format === 'pdf') {
         await importSinglePdf(file, buf, relativePath);
+        importedCount++;
       } else if (format === 'rar') {
-        await importSingleArchive(file, buf, relativePath, 'CBR', extractRarEntries);
+        importedCount += await importSingleArchive(file, buf, relativePath, 'CBR', extractRarEntries);
       } else {
-        await importSingleArchive(file, buf, relativePath, 'CBZ', extractZipEntries);
+        importedCount += await importSingleArchive(file, buf, relativePath, 'CBZ', extractZipEntries);
       }
-      importedCount++;
     } catch (err) {
       errorCount++;
       console.error('Erro ao importar', relativePath, err);
@@ -1250,13 +1264,37 @@ async function importComicFiles(fileOrEntries) {
   renderAll();
 }
 
-async function importSingleArchive(file, buf, relativePath, formatLabel, extractorFn) {
+async function importSingleArchive(file, buf, relativePath, formatLabel, extractorFn, depth = 0) {
   const { entries, readEntryBytes } = await extractorFn(buf);
 
   const imageEntries = entries.filter((e) => /\.(jpg|jpeg|png|webp|gif|avif)$/i.test(e.name));
   imageEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
 
   if (imageEntries.length === 0) {
+    // Handle comic pack archives (.rar/.zip containing nested .cbr/.cbz/.pdf comics)
+    const nestedComics = entries.filter((e) => /\.(cbz|cbr|zip|rar|pdf)$/i.test(e.name));
+    if (nestedComics.length > 0 && depth < 2) {
+      nestedComics.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+      let nestedAdded = 0;
+      const baseDir = (relativePath || file.name).replace(/\.(rar|zip|cbr|cbz)$/i, '');
+      for (const ne of nestedComics) {
+        const innerBytes = await readEntryBytes(ne);
+        const innerBuf = innerBytes.buffer.slice(innerBytes.byteOffset, innerBytes.byteOffset + innerBytes.byteLength);
+        const innerName = ne.name.split('/').pop() || ne.name;
+        const innerRel = `${baseDir}/${ne.name}`;
+        const innerFmt = detectArchiveFormat(innerBuf, innerName);
+        const innerFile = new File([innerBuf], innerName);
+        if (innerFmt === 'pdf') {
+          await importSinglePdf(innerFile, innerBuf, innerRel);
+          nestedAdded++;
+        } else if (innerFmt === 'rar') {
+          nestedAdded += await importSingleArchive(innerFile, innerBuf, innerRel, 'CBR', extractRarEntries, depth + 1);
+        } else if (innerFmt === 'zip') {
+          nestedAdded += await importSingleArchive(innerFile, innerBuf, innerRel, 'CBZ', extractZipEntries, depth + 1);
+        }
+      }
+      if (nestedAdded > 0) return nestedAdded;
+    }
     throw new Error('Nenhuma imagem de página encontrada dentro do arquivo.');
   }
 
@@ -1337,10 +1375,11 @@ async function importSingleArchive(file, buf, relativePath, formatLabel, extract
 
   await dbPut('comics', comic);
   state.comics.push(comic);
+  return 1;
 }
 
-async function hydrateCloudComic(comic) {
-  if (!comic || !comic.isCloudOnly || !comic.driveId) return comic;
+async function hydrateCloudComic(comic, { force = false } = {}) {
+  if (!comic || (!comic.isCloudOnly && !force) || !comic.driveId) return comic;
 
   setImportProgress(true, `Baixando "${comic.title}" do Google Drive para abrir...`, 20);
   try {
@@ -1355,18 +1394,32 @@ async function hydrateCloudComic(comic) {
     const buf = await entry.file.arrayBuffer();
     const format = detectArchiveFormat(buf, entry.file.name);
 
+    if (format === 'html') {
+      throw new Error('O Google Drive retornou uma página HTML em vez do arquivo da HQ. Verifique se a pasta/arquivo está como "Qualquer pessoa com o link".');
+    }
+    if (format === 'unknown') {
+      throw new Error(`Formato não suportado para "${entry.file.name}". Use arquivos .PDF, .CBR, .CBZ ou .ZIP.`);
+    }
+
     if (format === 'pdf') {
       const blob = new Blob([buf], { type: 'application/pdf' });
       await dbPut('pages', { key: `${comic.id}_pdf`, blob });
       comic.format = 'PDF';
-      comic.pageCount = 1;
+      try {
+        const pdfInfo = await extractPdfCoverAndPageCount(buf);
+        comic.pageCount = pdfInfo.pageCount;
+        if (pdfInfo.coverDataUrl) comic.coverDataUrl = pdfInfo.coverDataUrl;
+      } catch (pdfErr) {
+        console.warn('Falha ao gerar capa do PDF na hidratação:', pdfErr);
+        comic.pageCount = Math.max(1, comic.pageCount || 1);
+      }
     } else {
       const extractorFn = format === 'rar' ? extractRarEntries : extractZipEntries;
       const { entries, readEntryBytes } = await extractorFn(buf);
       const imageEntries = entries.filter((e) => /\.(jpg|jpeg|png|webp|gif|avif)$/i.test(e.name));
       imageEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
       if (imageEntries.length === 0) {
-        throw new Error('Nenhuma página de imagem encontrada dentro desta HQ.');
+        throw new Error('Nenhuma página de imagem encontrada dentro desta HQ (pode ser um pacote .RAR com várias HQs — use "Importar" para desempacotar).');
       }
 
       // Enrich from ComicInfo.xml if present inside archive
@@ -1464,7 +1517,8 @@ async function importSinglePdf(file, existingBuf = null, relativePath = '') {
   const blob = new Blob([buf], { type: 'application/pdf' });
   await dbPut('pages', { key: `${id}_pdf`, blob });
 
-  const coverDataUrl = buildComicCoverSvg({
+  let pageCount = 1;
+  let coverDataUrl = buildComicCoverSvg({
     series: meta.series.slice(0, 18).toUpperCase(),
     subtitle: 'Documento PDF',
     issue: String(meta.issueNumber).padStart(2, '0'),
@@ -1475,6 +1529,14 @@ async function importSinglePdf(file, existingBuf = null, relativePath = '') {
     bg2: '#09090b',
     motif: 'star'
   });
+
+  try {
+    const pdfInfo = await extractPdfCoverAndPageCount(buf);
+    pageCount = pdfInfo.pageCount;
+    if (pdfInfo.coverDataUrl) coverDataUrl = pdfInfo.coverDataUrl;
+  } catch (err) {
+    console.warn('Falha ao extrair capa/páginas do PDF na importação:', err);
+  }
 
   const comic = {
     id,
@@ -1493,7 +1555,7 @@ async function importSinglePdf(file, existingBuf = null, relativePath = '') {
     fileName: file.name,
     relativePath,
     fileSize: file.size,
-    pageCount: 1,
+    pageCount,
     currentPage: 0,
     completed: false,
     readingSeconds: 0,
@@ -2561,6 +2623,40 @@ function renderAll() {
 }
 
 // ---------- Full-Screen Comic Reader Engine ----------
+function ensurePdfPageUrl(pageIdx) {
+  const docRef = state.reader.pdfDoc;
+  if (!docRef || pageIdx < 0 || pageIdx >= docRef.numPages) return Promise.resolve(null);
+  if (state.reader.pageUrls[pageIdx]) return Promise.resolve(state.reader.pageUrls[pageIdx]);
+  if (state.reader.pdfRenderPromises.has(pageIdx)) {
+    return state.reader.pdfRenderPromises.get(pageIdx);
+  }
+  const promise = renderPdfPageToBlobUrl(docRef, pageIdx + 1)
+    .then((url) => {
+      if (state.reader.pdfDoc !== docRef) {
+        URL.revokeObjectURL(url);
+        return null;
+      }
+      state.reader.pageUrls[pageIdx] = url;
+      return url;
+    })
+    .finally(() => {
+      state.reader.pdfRenderPromises.delete(pageIdx);
+    });
+  state.reader.pdfRenderPromises.set(pageIdx, promise);
+  return promise;
+}
+
+function prefetchPdfPages(centerIdx) {
+  const docRef = state.reader.pdfDoc;
+  if (!docRef) return;
+  const targets = [centerIdx + 1, centerIdx + 2, centerIdx - 1];
+  for (const idx of targets) {
+    if (idx >= 0 && idx < docRef.numPages && !state.reader.pageUrls[idx]) {
+      ensurePdfPageUrl(idx).catch(() => {});
+    }
+  }
+}
+
 async function openReader(comicId) {
   const comic = state.comics.find((c) => c.id === comicId);
   if (!comic) return;
@@ -2570,35 +2666,100 @@ async function openReader(comicId) {
       await hydrateCloudComic(comic);
       renderAll();
     } catch (err) {
-      showToast(`Não foi possível baixar "${comic.title}" do Drive: ${err.message}`, 5500);
+      showToast(`Não foi possível baixar "${comic.title}" do Drive: ${err.message}`, 6000);
       return;
     }
   }
 
   cleanupReaderUrls();
 
+  try {
+    if (comic.isSample && comic.samplePages) {
+      state.reader.pageUrls = comic.samplePages;
+    } else if (comic.format === 'PDF') {
+      let rec = await dbGet('pages', `${comic.id}_pdf`);
+      if ((!rec || !rec.blob) && comic.driveId) {
+        await hydrateCloudComic(comic, { force: true });
+        rec = await dbGet('pages', `${comic.id}_pdf`);
+      }
+      if (!rec || !rec.blob) {
+        showToast(`Arquivo PDF de "${comic.title}" não encontrado no armazenamento local. Tente importar novamente.`, 6000);
+        return;
+      }
+
+      setImportProgress(true, `Abrindo páginas de "${comic.title}"...`, 75);
+      let pdfDoc;
+      try {
+        pdfDoc = await loadPdfDocument(rec.blob);
+      } catch (pdfErr) {
+        setImportProgress(false);
+        // If this was downloaded from Drive earlier with a bad payload, try one fresh re-download!
+        if (comic.driveId) {
+          try {
+            await hydrateCloudComic(comic, { force: true });
+            const freshRec = await dbGet('pages', `${comic.id}_pdf`);
+            if (freshRec && freshRec.blob) {
+              pdfDoc = await loadPdfDocument(freshRec.blob);
+            }
+          } catch (retryErr) {
+            showToast(`Não foi possível abrir o PDF "${comic.title}": ${retryErr.message}`, 6500);
+            return;
+          }
+        }
+        if (!pdfDoc) {
+          showToast(`Não foi possível abrir o PDF "${comic.title}": ${pdfErr.message}`, 6500);
+          return;
+        }
+      }
+      setImportProgress(false);
+
+      state.reader.pdfDoc = pdfDoc;
+      state.reader.pdfUrl = URL.createObjectURL(rec.blob);
+      state.reader.pageUrls = new Array(pdfDoc.numPages).fill(null);
+
+      // Upgrade page count on older cached PDFs (previously stored as 1)
+      if (comic.pageCount !== pdfDoc.numPages) {
+        comic.pageCount = pdfDoc.numPages;
+        await dbPut('comics', comic);
+      }
+    } else {
+      let urls = [];
+      for (let i = 0; i < comic.pageCount; i++) {
+        const rec = await dbGet('pages', `${comic.id}_${i}`);
+        if (rec && rec.blob) urls.push(URL.createObjectURL(rec.blob));
+      }
+      if (urls.length === 0 && comic.driveId) {
+        await hydrateCloudComic(comic, { force: true });
+        if (comic.format === 'PDF') {
+          return openReader(comicId);
+        }
+        urls = [];
+        for (let i = 0; i < comic.pageCount; i++) {
+          const rec = await dbGet('pages', `${comic.id}_${i}`);
+          if (rec && rec.blob) urls.push(URL.createObjectURL(rec.blob));
+        }
+      }
+      if (urls.length === 0) {
+        showToast(`Nenhuma página encontrada para "${comic.title}". Tente reimportar o arquivo.`, 6000);
+        return;
+      }
+      state.reader.pageUrls = urls;
+    }
+  } catch (err) {
+    setImportProgress(false);
+    console.error('Erro ao abrir HQ:', err);
+    showToast(`Erro ao abrir "${comic.title}": ${err.message}`, 6000);
+    return;
+  }
+
   state.reader.isOpen = true;
   state.reader.comicId = comicId;
-  state.reader.pageIndex = Math.min(comic.currentPage || 0, Math.max(0, comic.pageCount - 1));
+  state.reader.pageIndex = Math.min(comic.currentPage || 0, Math.max(0, state.reader.pageUrls.length - 1));
   state.reader.dir = comic.rtl ? 'rtl' : state.reader.dir || 'ltr';
   state.reader.sessionSeconds = 0;
   state.reader.hudVisible = true;
   state.reader.isPaused = false;
   state.reader.lastActivityAt = Date.now();
-
-  if (comic.isSample && comic.samplePages) {
-    state.reader.pageUrls = comic.samplePages;
-  } else if (comic.format === 'PDF') {
-    const rec = await dbGet('pages', `${comic.id}_pdf`);
-    if (rec && rec.blob) state.reader.pdfUrl = URL.createObjectURL(rec.blob);
-  } else {
-    const urls = [];
-    for (let i = 0; i < comic.pageCount; i++) {
-      const rec = await dbGet('pages', `${comic.id}_${i}`);
-      if (rec && rec.blob) urls.push(URL.createObjectURL(rec.blob));
-    }
-    state.reader.pageUrls = urls;
-  }
 
   document.getElementById('readerOverlay').classList.remove('hidden');
   document.body.style.overflow = 'hidden';
@@ -2617,6 +2778,19 @@ async function openReader(comicId) {
 }
 
 function cleanupReaderUrls() {
+  state.reader.renderToken++;
+  if (state.reader.pdfObserver) {
+    state.reader.pdfObserver.disconnect();
+    state.reader.pdfObserver = null;
+  }
+  state.reader.pdfRenderPromises.clear();
+  if (state.reader.pdfDoc) {
+    const doc = state.reader.pdfDoc;
+    state.reader.pdfDoc = null;
+    try {
+      doc.destroy();
+    } catch {}
+  }
   for (const url of state.reader.pageUrls) {
     if (url && url.startsWith('blob:')) URL.revokeObjectURL(url);
   }
@@ -2735,22 +2909,20 @@ function renderReaderPages() {
   const scrubber = document.getElementById('pageScrubber');
   const zoom = state.reader.zoom;
 
-  if (comic.format === 'PDF') {
-    zonePrev.classList.add('hidden');
-    zoneNext.classList.add('hidden');
-    scrubber.max = 0;
-    scrubber.value = 0;
-    document.getElementById('readerPageCounter').textContent = 'Visualizador PDF';
-    document.getElementById('readerProgressPct').textContent = 'Cronômetro ativo';
-    container.className = 'w-full h-full pt-14 pb-20 px-2 sm:px-6 flex items-center justify-center';
-    container.innerHTML = state.reader.pdfUrl
-      ? `<iframe src="${state.reader.pdfUrl}" class="w-full h-full rounded-xl bg-white border-0 shadow-2xl" title="${escapeHtml(comic.title)}"></iframe>`
-      : `<div class="text-sm text-white/70">Não foi possível carregar o PDF.</div>`;
+  if (state.reader.pdfObserver) {
+    state.reader.pdfObserver.disconnect();
+    state.reader.pdfObserver = null;
+  }
+
+  const token = ++state.reader.renderToken;
+  const urls = state.reader.pageUrls;
+  const total = urls.length;
+  if (total === 0) {
+    container.className = 'w-full h-full flex items-center justify-center p-6 text-center';
+    container.innerHTML = `<div class="text-sm text-white/75">Nenhuma página disponível para exibir.</div>`;
     return;
   }
 
-  const urls = state.reader.pageUrls;
-  const total = urls.length;
   const idx = Math.max(0, Math.min(total - 1, state.reader.pageIndex));
   state.reader.pageIndex = idx;
 
@@ -2777,16 +2949,73 @@ function renderReaderPages() {
     nextBanner.classList.add('hidden');
   }
 
+  const isPdf = Boolean(state.reader.pdfDoc);
+  const renderPageSlot = (pIdx, imgClass, imgStyle, slotAttrs = '') => {
+    const u = urls[pIdx];
+    if (u) {
+      return `<img src="${u}" data-page-slot="${pIdx}" ${slotAttrs} alt="Página ${pIdx + 1}" class="${imgClass}" style="${imgStyle}" />`;
+    }
+    return `<div data-page-slot="${pIdx}" ${slotAttrs} class="flex flex-col items-center justify-center gap-2 rounded-xl bg-white/5 border border-white/10 text-white/60 text-xs min-h-[60vh] w-[min(90vw,540px)]"><div class="w-6 h-6 border-2 border-white/30 border-t-white rounded-full animate-spin"></div><span>Carregando página ${pIdx + 1}...</span></div>`;
+  };
+
+  const hydrateSlot = (pIdx, imgClass, imgStyle, slotAttrs = '') => {
+    ensurePdfPageUrl(pIdx)
+      .then((u) => {
+        if (!u || state.reader.renderToken !== token) return;
+        const slot = container.querySelector(`[data-page-slot="${pIdx}"]`);
+        if (!slot || slot.tagName === 'IMG') return;
+        const img = document.createElement('img');
+        img.src = u;
+        img.alt = `Página ${pIdx + 1}`;
+        img.className = imgClass;
+        img.setAttribute('style', imgStyle);
+        img.dataset.pageSlot = String(pIdx);
+        if (slotAttrs.includes('data-vpage')) img.dataset.vpage = String(pIdx);
+        slot.replaceWith(img);
+      })
+      .catch((err) => {
+        if (state.reader.renderToken !== token) return;
+        const slot = container.querySelector(`[data-page-slot="${pIdx}"]`);
+        if (slot && slot.tagName !== 'IMG') {
+          slot.innerHTML = `<span class="text-red-300 px-4 text-center">Erro na página ${pIdx + 1}: ${escapeHtml(err.message)}</span>`;
+        }
+      });
+  };
+
   if (state.reader.mode === 'vertical') {
     zonePrev.classList.add('hidden');
     zoneNext.classList.add('hidden');
     stage.classList.remove('items-center', 'justify-center');
     container.className = 'w-full max-w-4xl mx-auto py-16 px-2 flex flex-col items-center gap-3';
+    const imgClass = 'rounded shadow-lg select-none';
+    const imgStyle = `width:${zoom}%; max-width:none; height:auto;`;
     container.innerHTML = urls
-      .map((u, i) => `<img src="${u}" data-vpage="${i}" alt="Página ${i + 1}" class="rounded shadow-lg select-none" style="width:${zoom}%; max-width:none; height:auto;" />`)
+      .map((_, i) => renderPageSlot(i, imgClass, imgStyle, `data-vpage="${i}"`))
       .join('');
-    const targetImg = container.querySelector(`[data-vpage="${idx}"]`);
-    if (targetImg) targetImg.scrollIntoView({ behavior: 'auto', block: 'start' });
+    const targetEl = container.querySelector(`[data-vpage="${idx}"]`);
+    if (targetEl) targetEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+
+    if (isPdf) {
+      // Lazy-render PDF pages as the user scrolls in Vertical Webtoon mode
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const pIdx = parseInt(entry.target.dataset.pageSlot || '-1', 10);
+            if (pIdx >= 0 && !state.reader.pageUrls[pIdx]) {
+              hydrateSlot(pIdx, imgClass, imgStyle, `data-vpage="${pIdx}"`);
+            }
+          }
+        },
+        { root: stage, rootMargin: '900px 0px' }
+      );
+      container.querySelectorAll('[data-page-slot]').forEach((el) => {
+        if (el.tagName !== 'IMG') observer.observe(el);
+      });
+      state.reader.pdfObserver = observer;
+      hydrateSlot(idx, imgClass, imgStyle, `data-vpage="${idx}"`);
+      if (idx + 1 < total) hydrateSlot(idx + 1, imgClass, imgStyle, `data-vpage="${idx + 1}"`);
+    }
   } else if (state.reader.mode === 'double') {
     zonePrev.classList.remove('hidden');
     zoneNext.classList.remove('hidden');
@@ -2801,27 +3030,42 @@ function renderReaderPages() {
       pair = rightIdx !== null ? (state.reader.dir === 'rtl' ? [rightIdx, leftIdx] : [leftIdx, rightIdx]) : [leftIdx];
     }
     const hStyle = zoom === 100 ? 'max-h-[92vh] max-w-[48vw] w-auto h-auto' : '';
-    container.innerHTML = pair
-      .map((pIdx) => `<img src="${urls[pIdx]}" alt="Página ${pIdx + 1}" class="rounded shadow-2xl object-contain ${hStyle}" style="${zoom !== 100 ? `height:${Math.round(zoom * 0.9)}vh; width:auto;` : ''}" />`)
-      .join('');
+    const imgClass = `rounded shadow-2xl object-contain ${hStyle}`;
+    const imgStyle = zoom !== 100 ? `height:${Math.round(zoom * 0.9)}vh; width:auto;` : '';
+    container.innerHTML = pair.map((pIdx) => renderPageSlot(pIdx, imgClass, imgStyle)).join('');
+
+    if (isPdf) {
+      pair.forEach((pIdx) => {
+        if (!urls[pIdx]) hydrateSlot(pIdx, imgClass, imgStyle);
+      });
+      prefetchPdfPages(Math.max(...pair));
+    }
   } else {
     zonePrev.classList.remove('hidden');
     zoneNext.classList.remove('hidden');
     stage.classList.add('items-center', 'justify-center');
     container.className = 'w-full h-full flex items-center justify-center p-2 sm:p-4 overflow-auto';
     const hStyle = zoom === 100 ? 'max-h-[92vh] max-w-[96vw] w-auto h-auto' : '';
-    container.innerHTML = `<img src="${urls[idx]}" alt="Página ${idx + 1}" class="rounded shadow-2xl object-contain ${hStyle}" style="${zoom !== 100 ? `height:${Math.round(zoom * 0.92)}vh; width:auto;` : ''}" />`;
+    const imgClass = `rounded shadow-2xl object-contain ${hStyle}`;
+    const imgStyle = zoom !== 100 ? `height:${Math.round(zoom * 0.92)}vh; width:auto;` : '';
+    container.innerHTML = renderPageSlot(idx, imgClass, imgStyle);
+
+    if (isPdf) {
+      if (!urls[idx]) hydrateSlot(idx, imgClass, imgStyle);
+      prefetchPdfPages(idx);
+    }
   }
 }
 
 function stepPage(delta) {
   const comic = state.comics.find((c) => c.id === state.reader.comicId);
-  if (!comic || comic.format === 'PDF') return;
+  if (!comic) return;
+  const totalPages = state.reader.pageUrls.length || comic.pageCount || 1;
   state.reader.lastActivityAt = Date.now();
 
   const effectiveDelta = state.reader.dir === 'rtl' ? -delta : delta;
   const stepSize = state.reader.mode === 'double' && state.reader.pageIndex > 0 ? 2 : 1;
-  const next = Math.max(0, Math.min(comic.pageCount - 1, state.reader.pageIndex + (effectiveDelta > 0 ? stepSize : -stepSize)));
+  const next = Math.max(0, Math.min(totalPages - 1, state.reader.pageIndex + (effectiveDelta > 0 ? stepSize : -stepSize)));
   if (next !== state.reader.pageIndex) {
     state.reader.pageIndex = next;
     recordReadingTick(comic, 0, 1);

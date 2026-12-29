@@ -1,4 +1,4 @@
-const CACHE_NAME = 'panels-hq-v5';
+const CACHE_NAME = 'panels-hq-v6';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -7,7 +7,8 @@ const APP_SHELL = [
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/icons/apple-touch-icon.png',
-  '/wasm/unrar.wasm'
+  '/wasm/unrar.wasm',
+  '/pdf.worker.min.mjs'
 ];
 
 self.addEventListener('install', (event) => {
