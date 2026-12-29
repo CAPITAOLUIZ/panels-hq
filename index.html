@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Panels HQ — Leitor de Quadrinhos</title>
+  <meta name="description" content="Painel e leitor PWA de quadrinhos inspirado no Panels (iOS), com ordenação cronológica automática, aba por editora e edição e rastreamento de tempo de leitura." />
+  <meta name="theme-color" content="#0b0d12" id="metaThemeColor" />
+
+  <!-- PWA & iOS Standalone App Metadata -->
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Panels HQ" />
+  <meta name="mobile-web-app-capable" content="yes" />
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] min-h-screen flex flex-col">
+
+  <!-- Global Drag & Drop Overlay -->
+  <div id="dropOverlay" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 pointer-events-none transition-opacity duration-150">
+    <div class="bg-[var(--card)] border-2 border-dashed border-[var(--primary)] rounded-2xl p-8 max-w-md mx-4 text-center shadow-2xl">
+      <div class="w-14 h-14 rounded-2xl bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center mx-auto mb-4">
+        <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+      </div>
+      <h2 class="text-lg font-semibold mb-1">Solte suas HQs aqui</h2>
+      <p class="text-sm text-[var(--muted-foreground)]">Suporte para arquivos <strong>.CBZ</strong>, <strong>.ZIP</strong>, <strong>.PDF</strong> ou imagens (.JPG, .PNG, .WEBP). Ordenação cronológica e editora detectadas automaticamente.</p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="appShell" class="flex flex-1 min-h-screen">
+
+    <!-- Desktop Sidebar (Panels iOS / iPadOS style) -->
+    <aside class="hidden md:flex md:flex-col w-64 shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] sticky top-0 h-screen select-none">
+      <!-- Brand Header -->
+      <div class="px-5 pt-5 pb-4 flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center shadow-sm">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="8" height="10" rx="1.5"/>
+              <rect x="13" y="3" width="8" height="6" rx="1.5"/>
+              <rect x="13" y="11" width="8" height="10" rx="1.5"/>
+              <rect x="3" y="15" width="8" height="6" rx="1.5"/>
+            </svg>
+          </div>
+          <div>
+            <div class="font-bold text-base tracking-tight leading-tight">Panels HQ</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Biblioteca Pessoal</div>
+          </div>
+        </div>
+        <button id="themeToggleDesktop" title="Alternar tema claro/escuro" class="p-2 rounded-xl hover:bg-[var(--secondary)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition cursor-pointer" aria-label="Alternar tema">
+          <svg class="w-4 h-4 theme-icon-sun hidden" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364 6.364l-1.414-1.414M7.05 7.05L5.636 5.636m12.728 0l-1.414 1.414M7.05 16.95l-1.414 1.414M16 12a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
+          <svg class="w-4 h-4 theme-icon-moon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+        </button>
+      </div>
+
+      <!-- Primary Action: Import -->
+      <div class="px-4 mb-4 space-y-2">
+        <button id="sidebarImportBtn" class="w-full py-2.5 px-3.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] font-medium text-sm flex items-center justify-center gap-2 hover:opacity-90 active:scale-[0.99] transition cursor-pointer shadow-sm">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>
+          Importar HQs
+        </button>
+      </div>
+
+      <!-- Navigation Links -->
+      <nav class="px-3 space-y-1 flex-1 overflow-y-auto" aria-label="Navegação principal">
+        <button data-tab="library" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zm10 0a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zm10 0a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z"/></svg>
+          <span class="flex-1 text-left">Biblioteca</span>
+          <span id="navCountLibrary" class="text-xs px-1.5 py-0.5 rounded-md bg-[var(--secondary)] text-[var(--muted-foreground)] tabular-nums">0</span>
+        </button>
+
+        <button data-tab="chronology" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+          <span class="flex-1 text-left">Ordem Cronológica</span>
+        </button>
+
+        <button data-tab="publishers" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"/></svg>
+          <span class="flex-1 text-left">Editoras &amp; Edições</span>
+          <span id="navCountPublishers" class="text-xs px-1.5 py-0.5 rounded-md bg-[var(--secondary)] text-[var(--muted-foreground)] tabular-nums">0</span>
+        </button>
+
+        <button data-tab="stats" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>
+          <span class="flex-1 text-left">Tempo de Leitura</span>
+        </button>
+
+        <!-- Quick Publishers List in Sidebar -->
+        <div class="pt-5 pb-2 px-3">
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Suas Editoras</div>
+        </div>
+        <div id="sidebarPublishersList" class="space-y-0.5 px-1"></div>
+      </nav>
+
+      <!-- Install as App + Live Reading Time Mini Card -->
+      <div class="p-4 border-t border-[var(--border)] space-y-2.5">
+        <button id="sidebarInstallAppBtn" class="w-full py-2 px-3 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer">
+          <svg class="w-4 h-4 text-[var(--primary)]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V3"/></svg>
+          <span>Instalar como App</span>
+        </button>
+
+        <button id="sidebarStatsCard" class="w-full text-left p-3 rounded-xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)]/50 transition cursor-pointer">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-medium text-[var(--muted-foreground)]">Leitura hoje</span>
+            <span id="sidebarGoalPct" class="text-xs font-semibold text-[var(--primary)] tabular-nums">0%</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-2 mb-2">
+            <span id="sidebarTodayTime" class="text-base font-bold tabular-nums">0 min</span>
+            <span id="sidebarTotalTime" class="text-xs text-[var(--muted-foreground)] tabular-nums">Total: 0 min</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-[var(--secondary)] overflow-hidden">
+            <div id="sidebarGoalBar" class="h-full rounded-full bg-[var(--primary)] transition-all duration-300" style="width: 0%"></div>
+          </div>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="flex-1 flex flex-col min-w-0 pb-24 md:pb-6">
+
+      <!-- Top Header Bar -->
+      <header class="sticky top-0 z-20 bg-[var(--background)]/90 backdrop-blur-md border-b border-[var(--border)] px-4 sm:px-6 py-3 safe-top">
+        <div class="max-w-7xl mx-auto flex items-center justify-between gap-2.5 sm:gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="md:hidden w-8 h-8 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="8" height="10" rx="1.5"/>
+                <rect x="13" y="3" width="8" height="6" rx="1.5"/>
+                <rect x="13" y="11" width="8" height="10" rx="1.5"/>
+                <rect x="3" y="15" width="8" height="6" rx="1.5"/>
+              </svg>
+            </div>
+            <h1 id="pageTitle" class="text-lg sm:text-xl font-bold tracking-tight truncate">Biblioteca</h1>
+          </div>
+
+          <div class="flex items-center gap-2 sm:gap-2.5 flex-1 justify-end max-w-xl">
+            <!-- Search Input -->
+            <div class="relative flex-1 max-w-xs hidden sm:block">
+              <svg class="w-4 h-4 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M17 11A6 6 0 115 11a6 6 0 0112 0z"/></svg>
+              <input id="searchInput" type="search" placeholder="Buscar HQ, série, editora, ano..." class="w-full pl-9 pr-3 py-1.5 text-sm rounded-xl bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)] transition" />
+            </div>
+
+            <!-- Live Reading Time Pill -->
+            <button id="headerTimerPill" title="Ver estatísticas de tempo de leitura" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-medium hover:border-[var(--primary)]/50 transition cursor-pointer shrink-0">
+              <svg class="w-3.5 h-3.5 text-[var(--primary)]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+              <span id="headerTodayTime" class="tabular-nums font-semibold">0m</span>
+              <span class="hidden lg:inline text-[var(--muted-foreground)]">hoje</span>
+            </button>
+
+            <!-- Mobile Theme Toggle -->
+            <button id="themeToggleMobile" class="md:hidden p-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)] cursor-pointer shrink-0" aria-label="Alternar tema">
+              <svg class="w-4 h-4 theme-icon-sun hidden" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v2m0 14v2m9-9h-2M5 12H3m15.364 6.364l-1.414-1.414M7.05 7.05L5.636 5.636m12.728 0l-1.414 1.414M7.05 16.95l-1.414 1.414M16 12a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
+              <svg class="w-4 h-4 theme-icon-moon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+            </button>
+
+            <!-- Mobile Install App Button -->
+            <button id="mobileInstallAppBtn" class="md:hidden p-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-[var(--primary)] cursor-pointer shrink-0" title="Instalar como App" aria-label="Instalar como App">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V3"/></svg>
+            </button>
+
+            <!-- Mobile Import Button -->
+            <button id="mobileImportBtn" class="md:hidden px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>
+              Importar
+            </button>
+          </div>
+        </div>
+
+        <!-- Mobile Search Row -->
+        <div class="sm:hidden mt-2.5 relative">
+          <svg class="w-4 h-4 text-[var(--muted-foreground)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M17 11A6 6 0 115 11a6 6 0 0112 0z"/></svg>
+          <input id="mobileSearchInput" type="search" placeholder="Buscar HQ, série, editora..." class="w-full pl-9 pr-3 py-1.5 text-sm rounded-xl bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]" />
+        </div>
+      </header>
+
+      <!-- Import Progress Banner -->
+      <div id="importBanner" class="hidden bg-[var(--card)] border-b border-[var(--border)] px-4 sm:px-6 py-2.5">
+        <div class="max-w-7xl mx-auto flex items-center gap-3">
+          <div class="w-4 h-4 border-2 border-[var(--primary)] border-t-transparent rounded-full animate-spin shrink-0"></div>
+          <span id="importBannerText" class="text-sm font-medium flex-1 truncate">Processando quadrinhos...</span>
+          <span id="importBannerPct" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]">0%</span>
+        </div>
+      </div>
+
+      <!-- Main Dynamic View Container -->
+      <main id="mainContent" class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 space-y-6"></main>
+
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation (iOS Panels Tab Bar) -->
+  <nav class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[var(--sidebar)]/95 backdrop-blur-md border-t border-[var(--border)] px-2 pt-1.5 safe-bottom flex items-center justify-around" aria-label="Navegação móvel">
+    <button data-tab="library" class="mobile-nav-btn flex flex-col items-center gap-0.5 px-3 py-1 rounded-lg text-xs font-medium cursor-pointer">
+      <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zm10 0a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zm10 0a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z"/></svg>
+      <span>Biblioteca</span>
+    </button>
+    <button data-tab="chronology" class="mobile-nav-btn flex flex-col items-center gap-0.5 px-3 py-1 rounded-lg text-xs font-medium cursor-pointer">
+      <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+      <span>Cronologia</span>
+    </button>
+    <button data-tab="publishers" class="mobile-nav-btn flex flex-col items-center gap-0.5 px-3 py-1 rounded-lg text-xs font-medium cursor-pointer">
+      <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"/></svg>
+      <span>Editoras</span>
+    </button>
+    <button data-tab="stats" class="mobile-nav-btn flex flex-col items-center gap-0.5 px-3 py-1 rounded-lg text-xs font-medium cursor-pointer">
+      <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>
+      <span>Tempo</span>
+    </button>
+  </nav>
+
+  <!-- Hidden File Inputs -->
+  <input id="fileInputComics" type="file" multiple accept=".cbz,.zip,.pdf,image/*" class="hidden" />
+  <input id="fileInputFolder" type="file" webkitdirectory directory multiple class="hidden" />
+  <input id="fileInputBackup" type="file" accept=".json,application/json" class="hidden" />
+
+  <!-- Import Modal -->
+  <div id="importModal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-[var(--border)]">
+        <div>
+          <h2 class="text-base font-bold">Importar Quadrinhos</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Tudo fica salvo offline no seu aparelho (IndexedDB, sem limite de nuvem)</p>
+        </div>
+        <button id="closeImportModal" class="p-1.5 rounded-lg hover:bg-[var(--secondary)] text-[var(--muted-foreground)] cursor-pointer" aria-label="Fechar">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="p-5 space-y-4">
+        <div id="modalDropZone" class="border-2 border-dashed border-[var(--border)] hover:border-[var(--primary)] rounded-2xl p-6 text-center transition cursor-pointer bg-[var(--background)]/50">
+          <div class="w-12 h-12 rounded-2xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center mx-auto mb-3">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
+          </div>
+          <div class="font-semibold text-sm mb-1">Clique para escolher arquivos ou arraste aqui</div>
+          <p class="text-xs text-[var(--muted-foreground)]">Suporta <strong>.CBZ</strong>, <strong>.ZIP</strong>, <strong>.PDF</strong> e imagens (.JPG, .PNG, .WEBP)</p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <button id="btnSelectFiles" class="flex items-center gap-3 p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] text-left transition cursor-pointer">
+            <div class="w-9 h-9 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+            </div>
+            <div class="min-w-0">
+              <div class="text-sm font-semibold">Arquivos CBZ / PDF</div>
+              <div class="text-xs text-[var(--muted-foreground)]">Um ou vários arquivos</div>
+            </div>
+          </button>
+
+          <button id="btnSelectFolder" class="flex items-center gap-3 p-3.5 rounded-xl bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] text-left transition cursor-pointer">
+            <div class="w-9 h-9 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+            </div>
+            <div class="min-w-0">
+              <div class="text-sm font-semibold">Pasta de Páginas</div>
+              <div class="text-xs text-[var(--muted-foreground)]">Pasta com imagens da HQ</div>
+            </div>
+          </button>
+        </div>
+
+        <div class="rounded-xl bg-[var(--secondary)]/70 p-3.5 text-xs text-[var(--muted-foreground)] space-y-1.5">
+          <div class="font-semibold text-[var(--foreground)]">Detecção automática inteligente:</div>
+          <div>• Lê <code>ComicInfo.xml</code> dentro de arquivos <code>.cbz</code> quando disponível.</div>
+          <div>• Extrai <strong>Série</strong>, <strong>Edição (#)</strong>, <strong>Ano</strong> e <strong>Editora</strong> direto do nome do arquivo (ex.: <code>Batman (2016) #001 [DC Comics].cbz</code>) e organiza em ordem cronológica automaticamente.</div>
+          <div>• Arquivos <code>.cbr</code> (RAR) podem ser convertidos para <code>.cbz</code> (ZIP) ou importados como pasta de imagens.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Install as App (PWA) Modal -->
+  <div id="installModal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-[var(--border)]">
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="8" height="10" rx="1.5"/>
+              <rect x="13" y="3" width="8" height="6" rx="1.5"/>
+              <rect x="13" y="11" width="8" height="10" rx="1.5"/>
+              <rect x="3" y="15" width="8" height="6" rx="1.5"/>
+            </svg>
+          </div>
+          <div>
+            <h2 class="text-base font-bold">Usar como Aplicativo (PWA)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Tela cheia e leitura offline sem barra do navegador</p>
+          </div>
+        </div>
+        <button id="closeInstallModal" class="p-1.5 rounded-lg hover:bg-[var(--secondary)] text-[var(--muted-foreground)] cursor-pointer" aria-label="Fechar">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="p-5 space-y-4 text-xs">
+        <div id="nativeInstallSection" class="hidden">
+          <button id="triggerNativeInstallBtn" class="w-full py-3 px-4 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-sm font-bold hover:opacity-90 transition cursor-pointer shadow-sm">
+            Instalar Panels HQ agora
+          </button>
+        </div>
+
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5 space-y-1.5">
+          <div class="font-bold text-sm">iPhone / iPad (Safari — igual ao Panels)</div>
+          <ol class="list-decimal list-inside space-y-1 text-[var(--muted-foreground)]">
+            <li>Abra este site no <strong>Safari</strong>.</li>
+            <li>Toque no botão <strong>Compartilhar</strong> (quadrado com seta para cima).</li>
+            <li>Escolha <strong>Adicionar à Tela de Início</strong> e toque em <strong>Adicionar</strong>.</li>
+          </ol>
+        </div>
+
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5 space-y-1.5">
+          <div class="font-bold text-sm">Android / PC / Mac (Chrome ou Edge)</div>
+          <ol class="list-decimal list-inside space-y-1 text-[var(--muted-foreground)]">
+            <li>Clique no ícone de <strong>Instalar</strong> na barra de endereço (ou no menu ⋮ → <em>Instalar aplicativo</em>).</li>
+            <li>O <strong>Panels HQ</strong> abrirá em janela própria e funcionará mesmo <strong>sem internet</strong>.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Metadata Edit Modal -->
+  <div id="editModal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+      <div class="flex items-center justify-between px-5 py-4 border-b border-[var(--border)]">
+        <h2 class="text-base font-bold">Editar Informações da Edição</h2>
+        <button id="closeEditModal" class="p-1.5 rounded-lg hover:bg-[var(--secondary)] text-[var(--muted-foreground)] cursor-pointer" aria-label="Fechar">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <form id="editForm" class="p-5 space-y-3.5 max-h-[80vh] overflow-y-auto">
+        <input type="hidden" id="editComicId" />
+        <div>
+          <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Título da Edição</label>
+          <input id="editTitle" type="text" required class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Série / Arco</label>
+            <input id="editSeries" type="text" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Número da Edição (#)</label>
+            <input id="editIssue" type="number" step="0.1" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Editora</label>
+            <input id="editPublisher" list="publisherSuggestions" type="text" required class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+            <datalist id="publisherSuggestions">
+              <option value="DC Comics"></option>
+              <option value="Marvel Comics"></option>
+              <option value="Image Comics"></option>
+              <option value="Dark Horse"></option>
+              <option value="Vertigo"></option>
+              <option value="Panini / MSP"></option>
+              <option value="IDW Publishing"></option>
+              <option value="Shueisha / Mangá"></option>
+              <option value="Boom! Studios"></option>
+              <option value="Independente"></option>
+            </datalist>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Selo / Linha Editorial</label>
+            <input id="editImprint" type="text" placeholder="Ex: Black Label, Ultimate..." class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+        </div>
+        <div class="grid grid-cols-3 gap-3">
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Ano (Cronologia)</label>
+            <input id="editYear" type="number" min="1900" max="2100" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Mês</label>
+            <input id="editMonth" type="number" min="1" max="12" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Volume</label>
+            <input id="editVolume" type="number" min="1" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Roteirista / Artista</label>
+          <input id="editCreators" type="text" placeholder="Ex: Frank Miller, David Mazzucchelli" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]" />
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-[var(--muted-foreground)] mb-1">Sinopse / Notas</label>
+          <textarea id="editSummary" rows="2" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)]"></textarea>
+        </div>
+        <div class="flex items-center justify-between pt-3 border-t border-[var(--border)]">
+          <button type="button" id="deleteComicBtn" class="px-3.5 py-2 rounded-xl text-xs font-semibold text-[var(--error)] hover:bg-[var(--error)]/10 transition cursor-pointer">
+            Remover HQ
+          </button>
+          <div class="flex items-center gap-2">
+            <button type="button" id="cancelEditBtn" class="px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--secondary)] text-[var(--foreground)] hover:opacity-90 cursor-pointer">Cancelar</button>
+            <button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 cursor-pointer">Salvar Alterações</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Full-Screen Panels-Inspired Comic Reader Overlay -->
+  <div id="readerOverlay" class="hidden fixed inset-0 z-50 flex flex-col reader-bg-black select-none">
+
+    <!-- Reader Top HUD -->
+    <div id="readerTopHud" class="fixed top-0 inset-x-0 z-20 bg-gradient-to-b from-black/85 via-black/60 to-transparent px-4 py-3 safe-top transition-all duration-200">
+      <div class="max-w-6xl mx-auto flex items-center justify-between gap-3 text-white">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <button id="readerCloseBtn" class="p-2 rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-md transition cursor-pointer shrink-0" title="Voltar à biblioteca (Esc)">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>
+          </button>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span id="readerPublisherBadge" class="text-xs font-bold px-2 py-0.5 rounded-md bg-white/15 shrink-0">DC</span>
+              <h2 id="readerTitle" class="text-sm sm:text-base font-bold truncate">Título da HQ</h2>
+            </div>
+            <div id="readerSubtitle" class="text-xs text-white/70 truncate">Edição #1 • 1986</div>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <div id="readerTimerChip" class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/12 backdrop-blur-md text-xs font-mono tabular-nums" title="Tempo de leitura desta sessão (pausa automaticamente ao sair da aba)">
+            <span id="readerTimerDot" class="w-2 h-2 rounded-full bg-emerald-400 timer-dot"></span>
+            <span id="readerSessionClock">00:00</span>
+            <span class="hidden sm:inline text-white/55">|</span>
+            <span id="readerComicTotalClock" class="hidden sm:inline text-white/80">Total 0m</span>
+          </div>
+
+          <button id="readerSettingsBtn" class="p-2 rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-md transition cursor-pointer" title="Configurações de leitura">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>
+          </button>
+
+          <button id="readerFullscreenBtn" class="hidden sm:flex p-2 rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-md transition cursor-pointer" title="Tela cheia (F)">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Reader Settings Popover -->
+    <div id="readerSettingsPanel" class="hidden fixed top-16 right-4 z-30 w-72 rounded-2xl bg-zinc-900/95 border border-white/15 text-white p-4 shadow-2xl backdrop-blur-xl space-y-4 text-xs">
+      <div class="flex items-center justify-between">
+        <span class="font-bold text-sm">Modo de Leitura</span>
+        <button id="closeSettingsPanel" class="text-white/60 hover:text-white cursor-pointer">Fechar</button>
+      </div>
+
+      <div>
+        <div class="text-white/60 mb-1.5 font-medium">Layout das Páginas</div>
+        <div class="grid grid-cols-3 gap-1.5">
+          <button data-rmode="single" class="rmode-btn py-2 px-2 rounded-lg border border-white/15 font-medium cursor-pointer">Única</button>
+          <button data-rmode="double" class="rmode-btn py-2 px-2 rounded-lg border border-white/15 font-medium cursor-pointer">Dupla</button>
+          <button data-rmode="vertical" class="rmode-btn py-2 px-2 rounded-lg border border-white/15 font-medium cursor-pointer">Rolagem</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="text-white/60 mb-1.5 font-medium">Direção</div>
+        <div class="grid grid-cols-2 gap-1.5">
+          <button data-rdir="ltr" class="rdir-btn py-2 px-2 rounded-lg border border-white/15 font-medium cursor-pointer">Ocidental (E → D)</button>
+          <button data-rdir="rtl" class="rdir-btn py-2 px-2 rounded-lg border border-white/15 font-medium cursor-pointer">Mangá (D → E)</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="flex items-center justify-between text-white/60 mb-1.5 font-medium">
+          <span>Zoom</span>
+          <span id="zoomLabel" class="font-mono text-white">100%</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="zoomOutBtn" class="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer font-bold">−</button>
+          <input id="zoomRange" type="range" min="60" max="220" step="10" value="100" class="flex-1" />
+          <button id="zoomInBtn" class="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer font-bold">+</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="text-white/60 mb-1.5 font-medium">Fundo da Tela</div>
+        <div class="grid grid-cols-3 gap-1.5">
+          <button data-rbg="black" class="rbg-btn py-1.5 rounded-lg border border-white/15 bg-black text-white cursor-pointer">Preto</button>
+          <button data-rbg="charcoal" class="rbg-btn py-1.5 rounded-lg border border-white/15 bg-zinc-800 text-white cursor-pointer">Grafite</button>
+          <button data-rbg="paper" class="rbg-btn py-1.5 rounded-lg border border-white/15 bg-[#f4f1ea] text-zinc-900 cursor-pointer">Papel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Comic Viewport Stage -->
+    <div id="readerStage" class="flex-1 w-full h-full overflow-auto flex items-center justify-center relative">
+      <button id="zonePrev" class="hidden sm:flex fixed left-0 top-16 bottom-20 w-1/6 z-10 items-center justify-start pl-3 opacity-0 hover:opacity-100 transition cursor-pointer" aria-label="Página anterior">
+        <span class="w-10 h-10 rounded-full bg-black/55 text-white flex items-center justify-center backdrop-blur-md">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>
+        </span>
+      </button>
+      <button id="zoneNext" class="hidden sm:flex fixed right-0 top-16 bottom-20 w-1/6 z-10 items-center justify-end pr-3 opacity-0 hover:opacity-100 transition cursor-pointer" aria-label="Próxima página">
+        <span class="w-10 h-10 rounded-full bg-black/55 text-white flex items-center justify-center backdrop-blur-md">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+        </span>
+      </button>
+
+      <div id="readerPagesContainer" class="w-full h-full flex items-center justify-center p-2 sm:p-4"></div>
+    </div>
+
+    <!-- Next in Chronology Prompt -->
+    <div id="nextChronoBanner" class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-30">
+      <button id="nextChronoBtn" class="flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[var(--primary)] text-[var(--primary-foreground)] shadow-2xl font-semibold text-sm hover:opacity-95 transition cursor-pointer whitespace-nowrap">
+        <span>Próxima na Cronologia: <strong id="nextChronoTitle">...</strong></span>
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+      </button>
+    </div>
+
+    <!-- Reader Bottom HUD -->
+    <div id="readerBottomHud" class="fixed bottom-0 inset-x-0 z-20 bg-gradient-to-t from-black/90 via-black/65 to-transparent px-4 pt-6 pb-4 safe-bottom transition-all duration-200">
+      <div class="max-w-4xl mx-auto space-y-2 text-white">
+        <div class="flex items-center gap-3">
+          <button id="readerPrevBtn" class="p-2 rounded-xl bg-white/10 hover:bg-white/20 transition cursor-pointer shrink-0" title="Anterior">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>
+          </button>
+          <input id="pageScrubber" type="range" min="0" max="0" value="0" class="flex-1 cursor-pointer" />
+          <button id="readerNextBtn" class="p-2 rounded-xl bg-white/10 hover:bg-white/20 transition cursor-pointer shrink-0" title="Próxima">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+          </button>
+        </div>
+        <div class="flex items-center justify-between text-xs text-white/75 px-1">
+          <span id="readerPageCounter" class="font-mono tabular-nums font-semibold text-white">Página 1 de 1</span>
+          <span id="readerProgressPct" class="tabular-nums">0% lido</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed bottom-24 md:bottom-6 right-4 z-50 max-w-sm px-4 py-3 rounded-xl bg-[var(--card)] border border-[var(--border)] text-sm font-medium shadow-xl opacity-0 pointer-events-none translate-y-2 transition-all duration-200"></div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

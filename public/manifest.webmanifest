@@ -1,0 +1,28 @@
+{
+  "id": "/",
+  "name": "Panels HQ — Leitor de Quadrinhos",
+  "short_name": "Panels HQ",
+  "description": "Leitor pessoal de quadrinhos inspirado no Panels (iOS) com ordem cronológica automática, aba por editora e tempo de leitura.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "lang": "pt-BR",
+  "categories": ["books", "entertainment", "utilities"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
