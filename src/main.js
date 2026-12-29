@@ -1,5 +1,6 @@
 import './style.css';
 import { detectArchiveFormat, extractRarEntries } from './cbr.js';
+import { lookupCanonicalArc } from './chronology.js';
 import {
   getSavedDriveLink,
   saveDriveLink,
@@ -227,14 +228,35 @@ function parseComicFilename(rawName, relativePath = '') {
   const issueStr = issueNumber !== null ? ` #${String(issueNumber).padStart(2, '0')}` : '';
   const title = `${series}${issueStr}`;
 
+  // Consult canonical comic chronology database (for mixed folders without years in filenames!)
+  const canon = lookupCanonicalArc(`${series} ${fullContext}`);
+  let month = 1;
+  let canonRank = 50;
+  let era = '';
+  if (canon) {
+    if (!year) {
+      year = canon.year;
+      month = canon.month || 1;
+    } else if (year === canon.year) {
+      month = canon.month || 1;
+    }
+    canonRank = canon.canonRank ?? 50;
+    era = canon.era || '';
+    if (publisher === 'Independente' && canon.publisher) {
+      publisher = canon.publisher;
+    }
+  }
+
   return {
     title,
     series,
     issueNumber: issueNumber !== null ? issueNumber : 1,
     volume,
     year,
-    month: 1,
+    month,
     day: 1,
+    canonRank,
+    era,
     publisher,
     imprint: '',
     creators: '',
@@ -245,6 +267,12 @@ function parseComicFilename(rawName, relativePath = '') {
 
 // ---------- Automatic Chronological Comparator ----------
 function compareChronological(a, b) {
+  const hasManualA = typeof a.manualOrder === 'number';
+  const hasManualB = typeof b.manualOrder === 'number';
+  if (hasManualA && hasManualB && a.manualOrder !== b.manualOrder) {
+    return a.manualOrder - b.manualOrder;
+  }
+
   const ya = a.year || 9999;
   const yb = b.year || 9999;
   if (ya !== yb) return ya - yb;
@@ -252,6 +280,10 @@ function compareChronological(a, b) {
   const ma = a.month || 1;
   const mb = b.month || 1;
   if (ma !== mb) return ma - mb;
+
+  const ra = a.canonRank ?? 50;
+  const rb = b.canonRank ?? 50;
+  if (ra !== rb) return ra - rb;
 
   const da = a.day || 1;
   const db = b.day || 1;
@@ -781,7 +813,8 @@ const state = {
   statusFilter: 'all',
   sortBy: 'chronological',
   selectedPublisher: 'ALL',
-  chronoGrouping: 'year',
+  chronoPublisherFilter: 'ALL',
+  chronoGrouping: 'era',
   hideSamples: false,
   dailyGoalMinutes: 30,
   dailyStats: {},
@@ -1280,6 +1313,8 @@ async function importSingleArchive(file, buf, relativePath, formatLabel, extract
     year: meta.year,
     month: meta.month,
     day: meta.day,
+    canonRank: meta.canonRank ?? 50,
+    era: meta.era || '',
     publisher: meta.publisher,
     imprint: meta.imprint,
     creators: meta.creators,
@@ -1296,11 +1331,85 @@ async function importSingleArchive(file, buf, relativePath, formatLabel, extract
     addedAt: Date.now(),
     coverDataUrl,
     rtl: meta.rtl,
-    isSample: false
+    isSample: false,
+    isCloudOnly: false
   };
 
   await dbPut('comics', comic);
   state.comics.push(comic);
+}
+
+async function hydrateCloudComic(comic) {
+  if (!comic || !comic.isCloudOnly || !comic.driveId) return comic;
+
+  setImportProgress(true, `Baixando "${comic.title}" do Google Drive para abrir...`, 20);
+  try {
+    const entry = await downloadPublicDriveFile({
+      id: comic.driveId,
+      resourceKey: comic.driveResourceKey || '',
+      name: comic.fileName || `${comic.title}.cbz`,
+      relativePath: comic.relativePath || comic.fileName || comic.title
+    });
+
+    setImportProgress(true, `Preparando páginas de "${comic.title}"...`, 65);
+    const buf = await entry.file.arrayBuffer();
+    const format = detectArchiveFormat(buf, entry.file.name);
+
+    if (format === 'pdf') {
+      const blob = new Blob([buf], { type: 'application/pdf' });
+      await dbPut('pages', { key: `${comic.id}_pdf`, blob });
+      comic.format = 'PDF';
+      comic.pageCount = 1;
+    } else {
+      const extractorFn = format === 'rar' ? extractRarEntries : extractZipEntries;
+      const { entries, readEntryBytes } = await extractorFn(buf);
+      const imageEntries = entries.filter((e) => /\.(jpg|jpeg|png|webp|gif|avif)$/i.test(e.name));
+      imageEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+      if (imageEntries.length === 0) {
+        throw new Error('Nenhuma página de imagem encontrada dentro desta HQ.');
+      }
+
+      // Enrich from ComicInfo.xml if present inside archive
+      const xmlEntry = entries.find((e) => e.name.toLowerCase().endsWith('comicinfo.xml'));
+      if (xmlEntry) {
+        try {
+          const xmlBytes = await readEntryBytes(xmlEntry);
+          const xmlMeta = parseComicInfoXml(new TextDecoder('utf-8').decode(xmlBytes));
+          if (xmlMeta) {
+            if (xmlMeta.series) comic.series = xmlMeta.series;
+            if (xmlMeta.issueNumber !== null) comic.issueNumber = xmlMeta.issueNumber;
+            if (xmlMeta.year !== null) comic.year = xmlMeta.year;
+            if (xmlMeta.month !== null) comic.month = xmlMeta.month;
+            if (xmlMeta.publisher) comic.publisher = xmlMeta.publisher;
+            if (xmlMeta.imprint) comic.imprint = xmlMeta.imprint;
+            if (xmlMeta.creators) comic.creators = xmlMeta.creators;
+            if (xmlMeta.summary) comic.summary = xmlMeta.summary;
+            if (xmlMeta.rtl) comic.rtl = true;
+          }
+        } catch {}
+      }
+
+      for (let i = 0; i < imageEntries.length; i++) {
+        const pageBytes = await readEntryBytes(imageEntries[i]);
+        const blob = new Blob([pageBytes], { type: getMimeFromExt(imageEntries[i].name) });
+        if (i === 0) comic.coverDataUrl = await createThumbnailDataUrl(blob);
+        await dbPut('pages', { key: `${comic.id}_${i}`, blob });
+      }
+      comic.format = format === 'rar' ? 'CBR' : 'CBZ';
+      comic.pageCount = imageEntries.length;
+    }
+
+    comic.fileName = entry.file.name;
+    comic.fileSize = entry.file.size;
+    comic.isCloudOnly = false;
+    await dbPut('comics', comic);
+    await refreshStorageEstimate();
+    setImportProgress(false);
+    return comic;
+  } catch (err) {
+    setImportProgress(false);
+    throw err;
+  }
 }
 
 async function importImagesAsComic(folderPath, imageFiles) {
@@ -1570,7 +1679,13 @@ function renderComicCardHtml(comic, chronoIndex = null) {
         </h3>
         <div class="flex items-center justify-between gap-1 text-xs text-[var(--muted-foreground)] mt-0.5">
           <span class="truncate">${escapeHtml(comic.publisher)}</span>
-          ${comic.readingSeconds > 0 ? `<span class="shrink-0 tabular-nums">${formatDurationShort(comic.readingSeconds)}</span>` : `<span class="shrink-0">${comic.pageCount} pág</span>`}
+          ${
+            comic.isCloudOnly
+              ? `<span class="shrink-0 px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] font-semibold" style="font-size:10px;">Drive</span>`
+              : comic.readingSeconds > 0
+              ? `<span class="shrink-0 tabular-nums">${formatDurationShort(comic.readingSeconds)}</span>`
+              : `<span class="shrink-0">${comic.pageCount} pág</span>`
+          }
         </div>
       </div>
     </article>
@@ -1740,50 +1855,156 @@ function renderLibraryView() {
   bindComicCardEvents(main);
 }
 
-// ---------- View 2: Automatic Chronological Timeline ----------
+// ---------- View 2: Automatic Chronological Timeline & Reading Guide ----------
+async function reanalyzeLibraryChronology() {
+  let updated = 0;
+  for (const comic of state.comics) {
+    if (comic.isSample) continue;
+    const parsed = parseComicFilename(comic.fileName || comic.title, comic.relativePath || '');
+    delete comic.manualOrder;
+    if (!comic.year && parsed.year) comic.year = parsed.year;
+    if (parsed.era) comic.era = parsed.era;
+    if (parsed.canonRank !== undefined) comic.canonRank = parsed.canonRank;
+    if ((comic.publisher === 'Independente' || !comic.publisher) && parsed.publisher && parsed.publisher !== 'Independente') {
+      comic.publisher = parsed.publisher;
+    }
+    await dbPut('comics', comic);
+    updated++;
+  }
+  showToast(
+    updated > 0
+      ? `Ordem cronológica reanalisada em ${updated} ${updated === 1 ? 'HQ' : 'HQs'}!`
+      : 'Ordem cronológica atualizada!'
+  );
+  renderAll();
+}
+
+async function moveComicInChronology(comicId, delta, currentOrderedList) {
+  const idx = currentOrderedList.findIndex((c) => c.id === comicId);
+  const targetIdx = idx + delta;
+  if (idx < 0 || targetIdx < 0 || targetIdx >= currentOrderedList.length) return;
+
+  const list = [...currentOrderedList];
+  const [moved] = list.splice(idx, 1);
+  list.splice(targetIdx, 0, moved);
+
+  for (let i = 0; i < list.length; i++) {
+    list[i].manualOrder = i + 1;
+    await dbPut('comics', list[i]);
+  }
+  renderChronologyView();
+}
+
 function renderChronologyView() {
-  const sorted = [...getVisibleComics()].sort(compareChronological);
+  const allVisible = getVisibleComics();
+  const availablePublishers = [...new Set(allVisible.map((c) => c.publisher || 'Independente'))].sort((a, b) =>
+    a.localeCompare(b, 'pt-BR')
+  );
+  if (state.chronoPublisherFilter !== 'ALL' && !availablePublishers.includes(state.chronoPublisherFilter)) {
+    state.chronoPublisherFilter = 'ALL';
+  }
+
+  const scoped =
+    state.chronoPublisherFilter === 'ALL'
+      ? allVisible
+      : allVisible.filter((c) => (c.publisher || 'Independente') === state.chronoPublisherFilter);
+
+  const sorted = [...scoped].sort(compareChronological);
   const nextUnread = sorted.find((c) => !c.completed) || sorted[0];
+  const missingYearCount = sorted.filter((c) => !c.year).length;
 
   const groups = new Map();
   for (let i = 0; i < sorted.length; i++) {
     const c = sorted[i];
-    const key = state.chronoGrouping === 'year' ? (c.year ? String(c.year) : 'Sem Ano Definido') : c.series || c.title;
+    let key = '';
+    if (state.chronoGrouping === 'era') {
+      key = c.era || (c.year ? `${Math.floor(c.year / 10) * 10}s • ${c.year}` : `Série: ${c.series || c.title} (sem ano)`);
+    } else if (state.chronoGrouping === 'year') {
+      key = c.year ? String(c.year) : 'Sem Ano Definido (agrupadas por série)';
+    } else {
+      key = c.series || c.title;
+    }
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push({ comic: c, order: i + 1 });
   }
 
   const main = document.getElementById('mainContent');
   main.innerHTML = `
-    <section class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
-      <div class="space-y-1 min-w-0">
-        <div class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">Ordenação Automática</div>
-        <h2 class="text-lg font-bold">Linha do Tempo Cronológica</h2>
-        <p class="text-xs text-[var(--muted-foreground)]">Suas HQs são organizadas automaticamente por <strong>Ano → Mês → Série → Volume → Edição #</strong>.</p>
+    <section class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-4 sm:p-5 space-y-4">
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div class="space-y-1 min-w-0">
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--primary)]">Guia de Leitura Automático</div>
+          <h2 class="text-lg font-bold">Ordem Cronológica para Seguir</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            Mesmo com pastas misturadas no Drive, o sistema identifica sagas clássicas, anos, volumes e edições para montar a ordem <strong>1º → 2º → 3º</strong>.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btnReanalyzeChrono" class="px-3 py-2 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] text-xs font-semibold cursor-pointer transition" title="Reanalisar sagas, anos e editoras automaticamente">
+            Reanalisar Ordem Auto
+          </button>
+          ${
+            nextUnread
+              ? `
+            <button data-open-comic="${escapeHtml(nextUnread.id)}" class="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold flex items-center gap-2 hover:opacity-90 cursor-pointer shadow-sm">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/></svg>
+              Ler próximo: ${escapeHtml(nextUnread.title)}
+            </button>
+          `
+              : ''
+          }
+        </div>
       </div>
-      <div class="flex flex-wrap items-center gap-2.5">
+
+      <!-- Publisher Filter + Grouping Switcher -->
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[var(--border)]">
+        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          <button data-cpub="ALL" class="px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition whitespace-nowrap ${
+            state.chronoPublisherFilter === 'ALL'
+              ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+              : 'bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+          }">Todos (${allVisible.length})</button>
+          ${availablePublishers
+            .map((pub) => {
+              const meta = getPublisherMeta(pub);
+              const active = state.chronoPublisherFilter === pub;
+              return `
+                <button data-cpub="${escapeHtml(pub)}" class="px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition whitespace-nowrap flex items-center gap-1.5 ${
+                  active
+                    ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+                    : 'bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                }">
+                  <span class="w-2 h-2 rounded-full shrink-0" style="background:${active ? '#ffffff' : meta.color};"></span>
+                  ${escapeHtml(pub)}
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+
         <div class="flex rounded-xl bg-[var(--background)] border border-[var(--border)] p-1 text-xs font-semibold">
+          <button data-cgroup="era" class="px-3 py-1.5 rounded-lg cursor-pointer transition ${state.chronoGrouping === 'era' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)]'}">Por Saga / Era</button>
           <button data-cgroup="year" class="px-3 py-1.5 rounded-lg cursor-pointer transition ${state.chronoGrouping === 'year' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)]'}">Por Ano</button>
           <button data-cgroup="series" class="px-3 py-1.5 rounded-lg cursor-pointer transition ${state.chronoGrouping === 'series' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)]'}">Por Série</button>
         </div>
-        ${
-          nextUnread
-            ? `
-          <button data-open-comic="${escapeHtml(nextUnread.id)}" class="px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold flex items-center gap-2 hover:opacity-90 cursor-pointer shadow-sm">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/></svg>
-            Ler próximo: ${escapeHtml(nextUnread.title)}
-          </button>
-        `
-            : ''
-        }
       </div>
+
+      ${
+        missingYearCount > 0
+          ? `
+        <div class="rounded-xl bg-[var(--secondary)]/60 px-3.5 py-2 text-xs text-[var(--muted-foreground)]">
+          <strong>Dica:</strong> ${missingYearCount} ${missingYearCount === 1 ? 'HQ ainda está' : 'HQs ainda estão'} sem ano identificado no nome do arquivo. Você pode usar as setas <strong>↑ / ↓</strong> ou o ícone de lápis para definir o ano/posição exata.
+        </div>
+      `
+          : ''
+      }
     </section>
 
     ${
       sorted.length === 0
         ? `
       <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-10 text-center text-sm text-[var(--muted-foreground)]">
-        Importe quadrinhos para gerar sua linha do tempo cronológica automaticamente.
+        Importe ou catalogue uma pasta do Google Drive para gerar seu guia cronológico automaticamente.
       </div>
     `
         : `
@@ -1803,38 +2024,61 @@ function renderChronologyView() {
                 .map(({ comic, order }) => {
                   const pubMeta = getPublisherMeta(comic.publisher);
                   const pct = getProgressPct(comic);
+                  const folderHint =
+                    comic.relativePath && comic.relativePath.includes('/')
+                      ? comic.relativePath.split('/').slice(0, -1).join(' / ')
+                      : '';
                   return `
-                    <div class="group flex items-center gap-3.5 p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)]/50 transition">
-                      <div class="w-8 h-8 rounded-xl bg-[var(--secondary)] text-[var(--foreground)] font-mono font-bold text-xs flex items-center justify-center shrink-0">
-                        ${order}º
+                    <div class="group flex items-center gap-3 p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)]/50 transition">
+                      <div class="flex flex-col items-center gap-1 shrink-0">
+                        <div class="w-8 h-8 rounded-xl bg-[var(--secondary)] text-[var(--foreground)] font-mono font-bold text-xs flex items-center justify-center">
+                          ${order}º
+                        </div>
+                        <div class="flex items-center gap-0.5">
+                          <button data-move-up="${escapeHtml(comic.id)}" title="Subir na ordem de leitura" class="p-0.5 rounded hover:bg-[var(--secondary)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer" ${order === 1 ? 'disabled style="opacity:0.3"' : ''}>
+                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7"/></svg>
+                          </button>
+                          <button data-move-down="${escapeHtml(comic.id)}" title="Descer na ordem de leitura" class="p-0.5 rounded hover:bg-[var(--secondary)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer" ${order === sorted.length ? 'disabled style="opacity:0.3"' : ''}>
+                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>
+                          </button>
+                        </div>
                       </div>
+
                       <img src="${comic.coverDataUrl}" alt="${escapeHtml(comic.title)}" data-open-comic="${escapeHtml(comic.id)}" class="w-12 rounded-lg object-cover shrink-0 shadow cursor-pointer" style="height: 72px;" />
+
                       <div class="flex-1 min-w-0">
                         <div class="flex flex-wrap items-center gap-1.5 mb-1">
                           <span class="px-2 py-0.5 rounded-md text-white font-bold" style="background:${pubMeta.color}; font-size:11px;">${escapeHtml(comic.publisher)}</span>
                           <span class="px-2 py-0.5 rounded-md bg-[var(--secondary)] text-[var(--foreground)] font-mono font-semibold" style="font-size:11px;">Edição #${String(comic.issueNumber ?? 1).padStart(2, '0')}</span>
                           <span class="text-xs text-[var(--muted-foreground)]">${formatMonthYear(comic)}</span>
+                          ${
+                            comic.isCloudOnly
+                              ? `<span class="px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] font-semibold" style="font-size:10px;">Nuvem (Drive)</span>`
+                              : ''
+                          }
                         </div>
                         <div data-open-comic="${escapeHtml(comic.id)}" class="font-bold text-sm truncate cursor-pointer hover:text-[var(--primary)]">${escapeHtml(comic.title)}</div>
-                        <div class="text-xs text-[var(--muted-foreground)] truncate mt-0.5">${escapeHtml(comic.creators || comic.summary || `${comic.pageCount} páginas`)}</div>
+                        <div class="text-xs text-[var(--muted-foreground)] truncate mt-0.5">
+                          ${folderHint ? `Pasta: ${escapeHtml(folderHint)}` : escapeHtml(comic.creators || comic.summary || `${comic.pageCount} páginas`)}
+                        </div>
                       </div>
 
                       <div class="hidden sm:flex flex-col items-end gap-1.5 shrink-0 w-32">
                         <span class="text-xs font-semibold ${comic.completed ? 'text-[var(--success)]' : 'text-[var(--muted-foreground)]'}">
-                          ${comic.completed ? 'Concluída' : pct > 0 ? `${pct}% lido` : 'Não iniciada'}
+                          ${comic.isCloudOnly ? 'Baixar ao abrir' : comic.completed ? 'Concluída' : pct > 0 ? `${pct}% lido` : 'Não iniciada'}
                         </span>
                         <div class="w-full h-1.5 rounded-full bg-[var(--secondary)] overflow-hidden">
                           <div class="h-full rounded-full" style="width:${pct}%; background:${comic.completed ? 'var(--success)' : 'var(--primary)'};"></div>
                         </div>
-                        <span class="text-xs text-[var(--muted-foreground)] tabular-nums">${comic.readingSeconds > 0 ? formatDurationShort(comic.readingSeconds) : `${comic.pageCount} pág`}</span>
+                        <span class="text-xs text-[var(--muted-foreground)] tabular-nums">${comic.readingSeconds > 0 ? formatDurationShort(comic.readingSeconds) : comic.isCloudOnly ? 'Drive' : `${comic.pageCount} pág`}</span>
                       </div>
 
                       <div class="flex items-center gap-1 shrink-0">
-                        <button data-edit-comic="${escapeHtml(comic.id)}" title="Ajustar ano ou edição" class="p-2 rounded-xl hover:bg-[var(--secondary)] text-[var(--muted-foreground)] cursor-pointer">
+                        <button data-edit-comic="${escapeHtml(comic.id)}" title="Ajustar ano, editora ou edição" class="p-2 rounded-xl hover:bg-[var(--secondary)] text-[var(--muted-foreground)] cursor-pointer">
                           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536M9 11l6.5-6.5a2.121 2.121 0 013 3L12 14l-4 1 1-4z"/></svg>
                         </button>
                         <button data-open-comic="${escapeHtml(comic.id)}" class="px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer">
-                          ${pct > 0 && !comic.completed ? 'Continuar' : 'Ler'}
+                          ${comic.isCloudOnly ? 'Abrir' : pct > 0 && !comic.completed ? 'Continuar' : 'Ler'}
                         </button>
                       </div>
                     </div>
@@ -1851,11 +2095,28 @@ function renderChronologyView() {
     }
   `;
 
+  document.getElementById('btnReanalyzeChrono')?.addEventListener('click', reanalyzeLibraryChronology);
+
+  main.querySelectorAll('[data-cpub]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.chronoPublisherFilter = btn.dataset.cpub;
+      renderChronologyView();
+    });
+  });
+
   main.querySelectorAll('[data-cgroup]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.chronoGrouping = btn.dataset.cgroup;
       renderChronologyView();
     });
+  });
+
+  main.querySelectorAll('[data-move-up]').forEach((btn) => {
+    btn.addEventListener('click', () => moveComicInChronology(btn.dataset.moveUp, -1, sorted));
+  });
+
+  main.querySelectorAll('[data-move-down]').forEach((btn) => {
+    btn.addEventListener('click', () => moveComicInChronology(btn.dataset.moveDown, 1, sorted));
   });
 
   bindComicCardEvents(main);
@@ -2303,6 +2564,16 @@ function renderAll() {
 async function openReader(comicId) {
   const comic = state.comics.find((c) => c.id === comicId);
   if (!comic) return;
+
+  if (comic.isCloudOnly) {
+    try {
+      await hydrateCloudComic(comic);
+      renderAll();
+    } catch (err) {
+      showToast(`Não foi possível baixar "${comic.title}" do Drive: ${err.message}`, 5500);
+      return;
+    }
+  }
 
   cleanupReaderUrls();
 
@@ -2791,9 +3062,14 @@ function bindGlobalEvents() {
               <svg class="w-4 h-4 text-[var(--primary)] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
               <span class="text-xs font-semibold truncate">${escapeHtml(item.displayName || item.name)}</span>
             </button>
-            <button data-drive-import-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" data-drive-rk="${escapeHtml(item.resourceKey || '')}" class="px-2.5 py-1 rounded-lg bg-[var(--secondary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold transition cursor-pointer shrink-0">
-              Importar pasta
-            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button data-drive-catalog-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" data-drive-rk="${escapeHtml(item.resourceKey || '')}" class="px-2.5 py-1 rounded-lg bg-[var(--primary)]/15 text-[var(--primary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold transition cursor-pointer">
+                Ordenar (Leve)
+              </button>
+              <button data-drive-import-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" data-drive-rk="${escapeHtml(item.resourceKey || '')}" class="px-2.5 py-1 rounded-lg bg-[var(--secondary)] hover:bg-[var(--accent)] text-xs font-semibold transition cursor-pointer">
+                Baixar
+              </button>
+            </div>
           </div>
         `
             : `
@@ -2813,6 +3089,14 @@ function bindGlobalEvents() {
       listEl.querySelectorAll('[data-drive-open-folder]').forEach((btn) => {
         btn.addEventListener('click', () => {
           renderDriveFolder(btn.dataset.driveOpenFolder, btn.dataset.driveName, { resourceKey: btn.dataset.driveRk || '' });
+        });
+      });
+
+      listEl.querySelectorAll('[data-drive-catalog-folder]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pathPrefix = driveState.breadcrumbs.map((b) => b.name).join('/');
+          const fullFolderPath = pathPrefix ? `${pathPrefix}/${btn.dataset.driveName}` : btn.dataset.driveName;
+          catalogDriveFolderRecursive(btn.dataset.driveCatalogFolder, fullFolderPath, btn.dataset.driveRk || '');
         });
       });
 
@@ -2845,6 +3129,104 @@ function bindGlobalEvents() {
       });
     } catch (err) {
       listEl.innerHTML = `<div class="p-5 text-xs text-[var(--error)] leading-relaxed">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  // Fast on-demand cataloging: un-mixes all nested Drive subfolders into chronological order with ~0 MB downloaded!
+  async function catalogDriveFolderRecursive(folderId, folderPath, resourceKey = '') {
+    closeImportModal();
+    setImportProgress(true, `Analisando pastas misturadas em "${folderPath}" para montar sua ordem de leitura...`, 10);
+    try {
+      const files = await collectPublicDriveFolderRecursive(folderId, folderPath, resourceKey, ({ foldersVisited, filesFound, currentPath }) => {
+        setImportProgress(
+          true,
+          `Mapeando subpastas do Drive: ${foldersVisited} pastas, ${filesFound} HQs catalogadas (${currentPath})...`,
+          35
+        );
+      });
+
+      // Keep comic archive & PDF files for on-demand catalog
+      const comicFiles = files.filter((f) => /\.(cbz|cbr|zip|rar|pdf)$/i.test(f.name) || (f.mimeType || '').includes('pdf'));
+      if (comicFiles.length === 0) {
+        setImportProgress(false);
+        showToast(`Nenhuma HQ (.CBR, .CBZ, .ZIP ou .PDF) encontrada em "${folderPath}".`, 5000);
+        return;
+      }
+
+      let added = 0;
+      for (let i = 0; i < comicFiles.length; i++) {
+        const f = comicFiles[i];
+        // Avoid duplicating already cataloged Drive files
+        if (state.comics.some((c) => c.driveId === f.id)) continue;
+
+        const meta = parseComicFilename(f.name, f.relativePath || f.name);
+        const pubMeta = getPublisherMeta(meta.publisher);
+        const coverDataUrl = buildComicCoverSvg({
+          series: (meta.series || meta.title).slice(0, 22).toUpperCase(),
+          subtitle: meta.era || 'Clique para abrir do Drive',
+          issue: String(meta.issueNumber ?? 1).padStart(2, '0'),
+          year: meta.year || 'DRIVE',
+          publisherCode: pubMeta.code,
+          accent: pubMeta.color,
+          bg1: '#181e2c',
+          bg2: '#09090b',
+          motif: 'star'
+        });
+
+        const comic = {
+          id: 'drive-' + f.id,
+          driveId: f.id,
+          driveResourceKey: f.resourceKey || '',
+          isCloudOnly: true,
+          title: meta.title,
+          series: meta.series,
+          issueNumber: meta.issueNumber,
+          volume: meta.volume,
+          year: meta.year,
+          month: meta.month,
+          day: meta.day,
+          canonRank: meta.canonRank ?? 50,
+          era: meta.era || '',
+          publisher: meta.publisher,
+          imprint: meta.imprint,
+          creators: '',
+          summary: '',
+          format: f.name.toLowerCase().endsWith('.pdf') ? 'PDF' : f.name.toLowerCase().endsWith('.cbr') ? 'CBR' : 'CBZ',
+          fileName: f.name,
+          relativePath: f.relativePath || f.name,
+          pageCount: 1,
+          currentPage: 0,
+          completed: false,
+          readingSeconds: 0,
+          lastReadAt: null,
+          addedAt: Date.now() + i,
+          coverDataUrl,
+          rtl: meta.rtl,
+          isSample: false
+        };
+
+        await dbPut('comics', comic);
+        state.comics.push(comic);
+        added++;
+      }
+
+      setImportProgress(false);
+      // Automatically hide demo samples once user catalogs their real Drive!
+      if (added > 0 && !state.hideSamples) {
+        state.hideSamples = true;
+        await saveMeta();
+      }
+      state.activeTab = 'chronology';
+      renderAll();
+      showToast(
+        added > 0
+          ? `${added} ${added === 1 ? 'HQ organizada' : 'HQs organizadas'} em ordem cronológica (sem ocupar espaço até você abrir)!`
+          : 'Todas as HQs desta pasta já estavam no seu guia de leitura!',
+        5000
+      );
+    } catch (err) {
+      setImportProgress(false);
+      showToast(`Erro ao analisar pasta do Google Drive: ${err.message}`, 5500);
     }
   }
 
@@ -2922,6 +3304,12 @@ function bindGlobalEvents() {
       e.preventDefault();
       openFromDriveLink();
     }
+  });
+
+  document.getElementById('gdriveCatalogCurrentFolderBtn')?.addEventListener('click', () => {
+    if (!driveState.currentFolderId) return;
+    const fullPath = driveState.breadcrumbs.map((b) => b.name).join('/') || driveState.currentFolderName;
+    catalogDriveFolderRecursive(driveState.currentFolderId, fullPath, driveState.currentResourceKey);
   });
 
   document.getElementById('gdriveImportCurrentFolderBtn')?.addEventListener('click', () => {

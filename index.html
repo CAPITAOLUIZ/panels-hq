@@ -307,9 +307,14 @@
         <div id="gdriveExplorer" class="hidden space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div id="gdriveBreadcrumbs" class="flex items-center gap-1.5 text-xs overflow-x-auto no-scrollbar text-[var(--muted-foreground)]"></div>
-            <button id="gdriveImportCurrentFolderBtn" class="px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
-              Importar Pasta Atual (c/ Subpastas)
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="gdriveCatalogCurrentFolderBtn" class="px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold hover:opacity-90 cursor-pointer shrink-0 shadow-xs" title="Escaneia todas as subpastas em segundos sem ocupar espaço no aparelho; baixa cada HQ apenas quando você clicar em Ler">
+                Organizar Guia de Leitura (Sem Baixar Tudo)
+              </button>
+              <button id="gdriveImportCurrentFolderBtn" class="px-3 py-2 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] text-xs font-semibold cursor-pointer shrink-0">
+                Baixar Tudo Offline
+              </button>
+            </div>
           </div>
 
           <div id="gdriveList" class="rounded-xl bg-[var(--background)] border border-[var(--border)] divide-y divide-[var(--border)] max-h-64 overflow-y-auto"></div>
