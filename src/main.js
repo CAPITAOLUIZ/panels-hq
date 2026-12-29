@@ -1,4 +1,16 @@
 import './style.css';
+import { detectArchiveFormat, extractRarEntries } from './cbr.js';
+import {
+  getSavedDriveConfig,
+  saveDriveConfig,
+  isDriveSignedIn,
+  signOutDrive,
+  extractDriveFolderId,
+  signInWithGoogleDrive,
+  listDriveFolder,
+  collectDriveFolderFilesRecursive,
+  downloadDriveFileAsEntry
+} from './drive.js';
 
 /* =========================================================================
    PANELS HQ PWA — Core Engine
@@ -137,19 +149,39 @@ function detectPublisherFromText(text) {
   return 'Independente';
 }
 
-// ---------- Smart Filename Metadata Parser ----------
-function parseComicFilename(rawName) {
-  const base = rawName.replace(/\.(cbz|zip|pdf|cbr|jpg|jpeg|png|webp)$/i, '').replace(/[_]+/g, ' ').trim();
+// ---------- Smart Filename & Folder Path Metadata Parser ----------
+function parseComicFilename(rawName, relativePath = '') {
+  const cleanRel = (relativePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const pathParts = cleanRel ? cleanRel.split('/').filter(Boolean) : [];
+  const parentDirs = pathParts.length > 1 ? pathParts.slice(0, -1) : [];
+  const immediateParent = parentDirs.length > 0 ? parentDirs[parentDirs.length - 1] : '';
+  const fullContext = [...parentDirs, rawName].join(' ');
+
+  const base = rawName.replace(/\.(cbz|zip|pdf|cbr|rar|jpg|jpeg|png|webp|gif|avif)$/i, '').replace(/[_]+/g, ' ').trim();
   const working = base;
 
   let year = null;
   const yearMatch = working.match(/(?:\(|\[|\b)(19[3-9]\d|20[0-3]\d)(?:\)|\]|\b)/);
-  if (yearMatch) year = parseInt(yearMatch[1], 10);
+  if (yearMatch) {
+    year = parseInt(yearMatch[1], 10);
+  } else if (parentDirs.length > 0) {
+    for (let i = parentDirs.length - 1; i >= 0; i--) {
+      const pm = parentDirs[i].match(/(?:\(|\[|\b)(19[3-9]\d|20[0-3]\d)(?:\)|\]|\b)/);
+      if (pm) {
+        year = parseInt(pm[1], 10);
+        break;
+      }
+    }
+  }
 
-  const publisher = detectPublisherFromText(base);
+  // Detect publisher from filename first, then fall back to parent folder hierarchy (e.g. "DC Comics/Batman/01.cbr")
+  let publisher = detectPublisherFromText(base);
+  if (publisher === 'Independente' && parentDirs.length > 0) {
+    publisher = detectPublisherFromText(fullContext);
+  }
 
   let volume = 1;
-  const volMatch = working.match(/\b(?:vol(?:ume)?\.?\s*|v)(\d{1,3})\b/i);
+  const volMatch = working.match(/\b(?:vol(?:ume)?\.?\s*|v)(\d{1,3})\b/i) || immediateParent.match(/\b(?:vol(?:ume)?\.?\s*|v)(\d{1,3})\b/i);
   if (volMatch) volume = parseInt(volMatch[1], 10);
 
   let issueNumber = null;
@@ -168,20 +200,30 @@ function parseComicFilename(rawName) {
     }
   }
 
-  let series = working
-    .replace(/\([^)]*\)/g, ' ')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/(?:#|ed\.?\s*|edi[çc][ãa]o\s*|cap\.?\s*|ch\.?\s*)\d+(?:\.\d+)?/gi, ' ')
-    .replace(/\b(?:vol(?:ume)?\.?\s*|v)\d+\b/gi, ' ')
-    .replace(/\b(19[3-9]\d|20[0-3]\d)\b/g, ' ')
-    .replace(/\s+(?:dc comics|marvel comics|image comics|dark horse|idw publishing|boom!?\s*studios|panini|marvel|image|vertigo|shueisha)$/i, '')
-    .replace(/\s+-\s*$/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleanSeriesText = (text) =>
+    (text || '')
+      .replace(/[_]+/g, ' ')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/(?:#|ed\.?\s*|edi[çc][ãa]o\s*|cap\.?\s*|ch\.?\s*)\d+(?:\.\d+)?/gi, ' ')
+      .replace(/\b(?:vol(?:ume)?\.?\s*|v)\d+\b/gi, ' ')
+      .replace(/\b(19[3-9]\d|20[0-3]\d)\b/g, ' ')
+      .replace(/\s+(?:dc comics|marvel comics|image comics|dark horse|idw publishing|boom!?\s*studios|panini|marvel|image|vertigo|shueisha)$/i, '')
+      .replace(/\s+-\s*$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
 
+  let series = cleanSeriesText(working);
   if (issueNumber !== null) {
-    const trailingNumRe = new RegExp(`\\s+0*${String(issueNumber).replace('.', '\\.')}$`);
+    const trailingNumRe = new RegExp(`(?:^|\\s)0*${String(issueNumber).replace('.', '\\.')}$`);
     series = series.replace(trailingNumRe, '').trim();
+  }
+
+  // If filename was just a number or generic ("01.cbr", "Cap 02.cbz"), use the parent folder name as the series!
+  const genericSeries = !series || /^(?:ed|edi[çc][ãa]o|cap|cap[ií]tulo|vol|volume|issue|hq|parte|pt|ch|chapter)?\s*\d*$/i.test(series);
+  if (genericSeries && immediateParent) {
+    const parentClean = cleanSeriesText(immediateParent);
+    if (parentClean) series = parentClean;
   }
   if (!series) series = base;
 
@@ -987,7 +1029,87 @@ async function importBackupJson(file) {
   }
 }
 
-// ---------- Comic Importer (CBZ / ZIP / PDF / Folder / Images) ----------
+// ---------- Recursive Folder Scanners (Drag & Drop + File System Access API) ----------
+function readAllDirectoryEntries(dirReader) {
+  return new Promise((resolve, reject) => {
+    const all = [];
+    const readBatch = () => {
+      dirReader.readEntries((entries) => {
+        if (!entries.length) {
+          resolve(all);
+        } else {
+          all.push(...entries);
+          readBatch();
+        }
+      }, reject);
+    };
+    readBatch();
+  });
+}
+
+async function traverseWebkitEntry(entry, prefix = '', out = [], onProgress = () => {}) {
+  if (!entry) return;
+  if (entry.isFile) {
+    await new Promise((resolve) => {
+      entry.file(
+        (file) => {
+          const relativePath = prefix ? `${prefix}/${file.name}` : file.name;
+          out.push({ file, relativePath });
+          if (out.length % 15 === 0) onProgress(out.length, prefix || file.name);
+          resolve();
+        },
+        () => resolve()
+      );
+    });
+  } else if (entry.isDirectory) {
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    try {
+      const children = await readAllDirectoryEntries(entry.createReader());
+      for (const child of children) {
+        await traverseWebkitEntry(child, nextPrefix, out, onProgress);
+      }
+    } catch (e) {
+      console.warn('Falha ao ler pasta:', nextPrefix, e);
+    }
+  }
+}
+
+async function collectFilesFromDataTransfer(dataTransfer, onProgress = () => {}) {
+  const items = Array.from(dataTransfer?.items || []);
+  const hasEntries = items.some((it) => typeof it.webkitGetAsEntry === 'function');
+  if (hasEntries) {
+    const out = [];
+    const entries = items.map((it) => it.webkitGetAsEntry()).filter(Boolean);
+    for (const entry of entries) {
+      await traverseWebkitEntry(entry, '', out, onProgress);
+    }
+    if (out.length > 0) return out;
+  }
+  return Array.from(dataTransfer?.files || []).map((file) => ({
+    file,
+    relativePath: file.webkitRelativePath || file.name
+  }));
+}
+
+async function walkDirectoryHandle(dirHandle, prefix = '', out = [], onProgress = () => {}) {
+  for await (const [name, handle] of dirHandle.entries()) {
+    if (name.startsWith('.') || name === '__MACOSX') continue;
+    const rel = prefix ? `${prefix}/${name}` : name;
+    if (handle.kind === 'directory') {
+      await walkDirectoryHandle(handle, rel, out, onProgress);
+    } else if (handle.kind === 'file') {
+      try {
+        const file = await handle.getFile();
+        out.push({ file, relativePath: rel });
+        if (out.length % 15 === 0) onProgress(out.length, rel);
+      } catch (e) {
+        console.warn('Falha ao abrir arquivo:', rel, e);
+      }
+    }
+  }
+}
+
+// ---------- Comic Importer (CBR / CBZ / ZIP / RAR / PDF / Recursive Folders / Images) ----------
 function setImportProgress(visible, text = '', pct = 0) {
   const banner = document.getElementById('importBanner');
   if (!visible) {
@@ -999,63 +1121,88 @@ function setImportProgress(visible, text = '', pct = 0) {
   document.getElementById('importBannerPct').textContent = `${Math.round(pct)}%`;
 }
 
-async function importComicFiles(fileList) {
-  const files = Array.from(fileList || []);
-  if (!files.length) return;
+async function importComicFiles(fileOrEntries) {
+  const rawList = Array.from(fileOrEntries || []);
+  if (!rawList.length) return;
+
+  const normalized = rawList.map((item) =>
+    item && item.file instanceof File
+      ? { file: item.file, relativePath: item.relativePath || item.file.webkitRelativePath || item.file.name }
+      : { file: item, relativePath: item.webkitRelativePath || item.name }
+  );
 
   closeImportModal();
-  setImportProgress(true, 'Analisando arquivos selecionados...', 5);
+  setImportProgress(true, `Analisando ${normalized.length} arquivos encontrados...`, 5);
 
-  const imageFiles = [];
-  const archiveAndPdfFiles = [];
-  const unsupportedFiles = [];
+  const imageEntries = [];
+  const archiveAndPdfEntries = [];
 
-  for (const f of files) {
-    const lower = f.name.toLowerCase();
-    if (lower.endsWith('.cbz') || lower.endsWith('.zip') || lower.endsWith('.pdf')) {
-      archiveAndPdfFiles.push(f);
+  for (const item of normalized) {
+    const name = item.file.name || '';
+    if (!name || name.startsWith('._') || item.relativePath.includes('__MACOSX/')) continue;
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.cbz') || lower.endsWith('.cbr') || lower.endsWith('.zip') || lower.endsWith('.rar') || lower.endsWith('.pdf')) {
+      archiveAndPdfEntries.push(item);
     } else if (/\.(jpg|jpeg|png|webp|gif|avif)$/i.test(lower)) {
-      imageFiles.push(f);
-    } else if (lower.endsWith('.cbr') || lower.endsWith('.rar')) {
-      unsupportedFiles.push(f.name);
+      imageEntries.push(item);
     }
   }
 
   let importedCount = 0;
+  let errorCount = 0;
 
-  for (let idx = 0; idx < archiveAndPdfFiles.length; idx++) {
-    const file = archiveAndPdfFiles[idx];
-    const lower = file.name.toLowerCase();
-    setImportProgress(true, `Importando ${file.name} (${idx + 1}/${archiveAndPdfFiles.length})...`, ((idx + 0.3) / Math.max(1, archiveAndPdfFiles.length)) * 100);
+  // Sort archives naturally so chronological/issue order feels clean during import
+  archiveAndPdfEntries.sort((a, b) => a.relativePath.localeCompare(b.relativePath, undefined, { numeric: true, sensitivity: 'base' }));
+
+  const totalUnits = archiveAndPdfEntries.length + (imageEntries.length > 0 ? 1 : 0);
+
+  for (let idx = 0; idx < archiveAndPdfEntries.length; idx++) {
+    const { file, relativePath } = archiveAndPdfEntries[idx];
+    setImportProgress(
+      true,
+      `Importando ${file.name} (${idx + 1}/${archiveAndPdfEntries.length})...`,
+      ((idx + 0.3) / Math.max(1, totalUnits)) * 100
+    );
 
     try {
-      if (lower.endsWith('.pdf')) {
-        await importSinglePdf(file);
-        importedCount++;
+      const buf = await file.arrayBuffer();
+      const format = detectArchiveFormat(buf, file.name);
+      if (format === 'pdf') {
+        await importSinglePdf(file, buf, relativePath);
+      } else if (format === 'rar') {
+        await importSingleArchive(file, buf, relativePath, 'CBR', extractRarEntries);
       } else {
-        await importSingleCbz(file);
-        importedCount++;
+        await importSingleArchive(file, buf, relativePath, 'CBZ', extractZipEntries);
       }
+      importedCount++;
     } catch (err) {
-      console.error(err);
+      errorCount++;
+      console.error('Erro ao importar', relativePath, err);
       showToast(`Erro ao importar ${file.name}: ${err.message}`, 4500);
     }
   }
 
-  if (imageFiles.length > 0) {
+  if (imageEntries.length > 0) {
+    // Group images by full parent folder path so nested series never collide
     const groups = new Map();
-    for (const img of imageFiles) {
-      const rel = img.webkitRelativePath || '';
-      const folder = rel.includes('/') ? rel.split('/').slice(-2, -1)[0] : 'HQ Importada (Imagens)';
-      if (!groups.has(folder)) groups.set(folder, []);
-      groups.get(folder).push(img);
+    for (const item of imageEntries) {
+      const rel = (item.relativePath || '').replace(/\\/g, '/');
+      const parts = rel.split('/').filter(Boolean);
+      const folderKey = parts.length > 1 ? parts.slice(0, -1).join('/') : 'HQ Importada (Imagens)';
+      if (!groups.has(folderKey)) groups.set(folderKey, []);
+      groups.get(folderKey).push(item);
     }
     let gIdx = 0;
-    for (const [folderName, imgs] of groups.entries()) {
+    for (const [folderPath, imgs] of groups.entries()) {
       gIdx++;
-      setImportProgress(true, `Montando HQ "${folderName}" (${imgs.length} páginas)...`, (gIdx / groups.size) * 100);
-      imgs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-      await importImagesAsComic(folderName, imgs);
+      const displayFolder = folderPath.split('/').pop() || folderPath;
+      setImportProgress(
+        true,
+        `Montando HQ "${displayFolder}" (${imgs.length} páginas)...`,
+        ((archiveAndPdfEntries.length + gIdx / groups.size) / Math.max(1, archiveAndPdfEntries.length + 1)) * 100
+      );
+      imgs.sort((a, b) => a.file.name.localeCompare(b.file.name, undefined, { numeric: true, sensitivity: 'base' }));
+      await importImagesAsComic(folderPath, imgs.map((x) => x.file));
       importedCount++;
     }
   }
@@ -1063,18 +1210,18 @@ async function importComicFiles(fileList) {
   setImportProgress(false);
   await refreshStorageEstimate();
 
-  if (unsupportedFiles.length > 0) {
-    showToast(`Arquivos .CBR/.RAR (${unsupportedFiles[0]}) não são descompactados nativamente no navegador. Converta para .CBZ ou importe a pasta de imagens.`, 5500);
-  } else if (importedCount > 0) {
-    showToast(`${importedCount} ${importedCount === 1 ? 'quadrinho importado' : 'quadrinhos importados'} e ordenado${importedCount === 1 ? '' : 's'} cronologicamente!`);
+  if (importedCount > 0) {
+    const suffix = errorCount > 0 ? ` (${errorCount} com erro)` : '';
+    showToast(`${importedCount} ${importedCount === 1 ? 'quadrinho importado' : 'quadrinhos importados'} e ordenado${importedCount === 1 ? '' : 's'} cronologicamente!${suffix}`, 4000);
+  } else if (errorCount === 0) {
+    showToast('Nenhuma HQ (.CBR, .CBZ, .ZIP, .PDF ou imagens) foi encontrada nas pastas selecionadas.', 5000);
   }
 
   renderAll();
 }
 
-async function importSingleCbz(file) {
-  const buf = await file.arrayBuffer();
-  const { entries, readEntryBytes } = await extractZipEntries(buf);
+async function importSingleArchive(file, buf, relativePath, formatLabel, extractorFn) {
+  const { entries, readEntryBytes } = await extractorFn(buf);
 
   const imageEntries = entries.filter((e) => /\.(jpg|jpeg|png|webp|gif|avif)$/i.test(e.name));
   imageEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
@@ -1083,7 +1230,7 @@ async function importSingleCbz(file) {
     throw new Error('Nenhuma imagem de página encontrada dentro do arquivo.');
   }
 
-  const meta = parseComicFilename(file.name);
+  const meta = parseComicFilename(file.name, relativePath);
 
   const xmlEntry = entries.find((e) => e.name.toLowerCase().endsWith('comicinfo.xml'));
   if (xmlEntry) {
@@ -1140,8 +1287,9 @@ async function importSingleCbz(file) {
     imprint: meta.imprint,
     creators: meta.creators,
     summary: meta.summary,
-    format: 'CBZ',
+    format: formatLabel,
     fileName: file.name,
+    relativePath,
     fileSize: file.size,
     pageCount: imageEntries.length,
     currentPage: 0,
@@ -1158,8 +1306,9 @@ async function importSingleCbz(file) {
   state.comics.push(comic);
 }
 
-async function importImagesAsComic(folderName, imageFiles) {
-  const meta = parseComicFilename(folderName);
+async function importImagesAsComic(folderPath, imageFiles) {
+  const leafName = folderPath.split('/').pop() || folderPath;
+  const meta = parseComicFilename(leafName, folderPath);
   const id = 'comic-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
   let coverDataUrl = '';
 
@@ -1184,7 +1333,8 @@ async function importImagesAsComic(folderName, imageFiles) {
     creators: meta.creators,
     summary: meta.summary,
     format: 'IMG',
-    fileName: folderName,
+    fileName: leafName,
+    relativePath: folderPath,
     pageCount: imageFiles.length,
     currentPage: 0,
     completed: false,
@@ -1200,11 +1350,12 @@ async function importImagesAsComic(folderName, imageFiles) {
   state.comics.push(comic);
 }
 
-async function importSinglePdf(file) {
-  const meta = parseComicFilename(file.name);
+async function importSinglePdf(file, existingBuf = null, relativePath = '') {
+  const meta = parseComicFilename(file.name, relativePath);
   const pubMeta = getPublisherMeta(meta.publisher);
   const id = 'comic-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
-  const blob = new Blob([await file.arrayBuffer()], { type: 'application/pdf' });
+  const buf = existingBuf || (await file.arrayBuffer());
+  const blob = new Blob([buf], { type: 'application/pdf' });
   await dbPut('pages', { key: `${id}_pdf`, blob });
 
   const coverDataUrl = buildComicCoverSvg({
@@ -1234,6 +1385,7 @@ async function importSinglePdf(file) {
     summary: meta.summary,
     format: 'PDF',
     fileName: file.name,
+    relativePath,
     fileSize: file.size,
     pageCount: 1,
     currentPage: 0,
@@ -2506,7 +2658,7 @@ function bindGlobalEvents() {
   sDesktop.addEventListener('input', (e) => onSearch(e.target.value));
   sMobile.addEventListener('input', (e) => onSearch(e.target.value));
 
-  // Import triggers
+  // Import triggers & Import Modal Tabs
   document.getElementById('sidebarImportBtn').addEventListener('click', openImportModal);
   document.getElementById('mobileImportBtn').addEventListener('click', openImportModal);
   document.getElementById('closeImportModal').addEventListener('click', closeImportModal);
@@ -2514,12 +2666,54 @@ function bindGlobalEvents() {
     if (e.target.id === 'importModal') closeImportModal();
   });
 
+  const setImportTab = (tabName) => {
+    const isDrive = tabName === 'gdrive';
+    document.getElementById('importTabLocal').classList.toggle('hidden', isDrive);
+    document.getElementById('importTabGdrive').classList.toggle('hidden', !isDrive);
+    document.querySelectorAll('.import-tab-btn').forEach((btn) => {
+      const active = btn.dataset.importTab === tabName;
+      btn.className = `import-tab-btn px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 ${
+        active
+          ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+          : 'bg-[var(--secondary)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+      }`;
+    });
+  };
+  document.querySelectorAll('.import-tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setImportTab(btn.dataset.importTab));
+  });
+
   const fileComics = document.getElementById('fileInputComics');
   const fileFolder = document.getElementById('fileInputFolder');
   const fileBackup = document.getElementById('fileInputBackup');
   document.getElementById('btnSelectFiles').addEventListener('click', () => fileComics.click());
   document.getElementById('modalDropZone').addEventListener('click', () => fileComics.click());
-  document.getElementById('btnSelectFolder').addEventListener('click', () => fileFolder.click());
+
+  // Use File System Access API (recursive subfolder scan, works great with Google Drive Desktop!) with fallback to webkitdirectory
+  document.getElementById('btnSelectFolder').addEventListener('click', async () => {
+    if (typeof window.showDirectoryPicker === 'function') {
+      try {
+        const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+        closeImportModal();
+        setImportProgress(true, `Escaneando pasta "${dirHandle.name}" e subpastas...`, 5);
+        const collected = [];
+        await walkDirectoryHandle(dirHandle, dirHandle.name, collected, (count, path) => {
+          setImportProgress(true, `Escaneando subpastas... (${count} arquivos encontrados) — ${path}`, 15);
+        });
+        if (collected.length === 0) {
+          setImportProgress(false);
+          showToast(`Nenhum arquivo encontrado dentro de "${dirHandle.name}".`, 4500);
+          return;
+        }
+        await importComicFiles(collected);
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        console.warn('showDirectoryPicker falhou, usando fallback:', err);
+      }
+    }
+    fileFolder.click();
+  });
 
   fileComics.addEventListener('change', (e) => {
     importComicFiles(e.target.files);
@@ -2534,7 +2728,242 @@ function bindGlobalEvents() {
     e.target.value = '';
   });
 
-  // Drag & Drop anywhere
+  // Google Drive Cloud Browser Wiring
+  const driveState = {
+    currentFolderId: 'root',
+    currentFolderName: 'Meu Drive',
+    sharedWithMe: false,
+    breadcrumbs: [],
+    activeApiKey: ''
+  };
+
+  const savedDrive = getSavedDriveConfig();
+  const gdriveClientInput = document.getElementById('gdriveClientIdInput');
+  const gdriveApiKeyInput = document.getElementById('gdriveApiKeyInput');
+  const gdriveOriginText = document.getElementById('gdriveOriginText');
+  if (gdriveClientInput) gdriveClientInput.value = savedDrive.clientId;
+  if (gdriveApiKeyInput) gdriveApiKeyInput.value = savedDrive.apiKey;
+  if (gdriveOriginText) gdriveOriginText.textContent = window.location.origin;
+
+  document.getElementById('copyOriginBtn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.origin);
+      showToast(`Copiado: ${window.location.origin}`);
+    } catch {
+      showToast(window.location.origin);
+    }
+  });
+
+  async function renderDriveFolder(folderId, folderName, { sharedWithMe = false, resetTrail = false } = {}) {
+    const explorer = document.getElementById('gdriveExplorer');
+    const listEl = document.getElementById('gdriveList');
+    const crumbsEl = document.getElementById('gdriveBreadcrumbs');
+    explorer.classList.remove('hidden');
+    listEl.innerHTML = `<div class="p-6 text-center text-xs text-[var(--muted-foreground)]">Carregando pastas e HQs do Google Drive...</div>`;
+
+    driveState.currentFolderId = folderId;
+    driveState.currentFolderName = folderName;
+    driveState.sharedWithMe = sharedWithMe;
+
+    if (resetTrail) {
+      driveState.breadcrumbs = [{ id: folderId, name: folderName, sharedWithMe }];
+    } else {
+      const idx = driveState.breadcrumbs.findIndex((b) => b.id === folderId && b.sharedWithMe === sharedWithMe);
+      if (idx >= 0) driveState.breadcrumbs = driveState.breadcrumbs.slice(0, idx + 1);
+      else driveState.breadcrumbs.push({ id: folderId, name: folderName, sharedWithMe });
+    }
+
+    crumbsEl.innerHTML = driveState.breadcrumbs
+      .map(
+        (b, i) => `
+        <span class="opacity-50">/</span>
+        <button data-drive-crumb="${i}" class="hover:text-[var(--foreground)] cursor-pointer truncate max-w-[120px] ${
+          i === driveState.breadcrumbs.length - 1 ? 'text-[var(--foreground)] font-semibold' : ''
+        }">${escapeHtml(b.name)}</button>
+      `
+      )
+      .join('');
+
+    crumbsEl.querySelectorAll('[data-drive-crumb]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = driveState.breadcrumbs[parseInt(btn.dataset.driveCrumb, 10)];
+        if (target) renderDriveFolder(target.id, target.name, { sharedWithMe: target.sharedWithMe });
+      });
+    });
+
+    try {
+      const items = await listDriveFolder(folderId, {
+        sharedWithMe,
+        apiKey: driveState.activeApiKey
+      });
+
+      if (items.length === 0) {
+        listEl.innerHTML = `<div class="p-6 text-center text-xs text-[var(--muted-foreground)]">Nenhuma pasta ou HQ (.CBR, .CBZ, .PDF, imagens) encontrada aqui.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = items
+        .map((item) =>
+          item.isFolder
+            ? `
+          <div class="px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--card)] transition">
+            <button data-drive-open-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" class="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer">
+              <svg class="w-4 h-4 text-[var(--primary)] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+              <span class="text-xs font-semibold truncate">${escapeHtml(item.name)}</span>
+            </button>
+            <button data-drive-import-folder="${escapeHtml(item.id)}" data-drive-name="${escapeHtml(item.name)}" class="px-2.5 py-1 rounded-lg bg-[var(--secondary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold transition cursor-pointer shrink-0">
+              Importar pasta
+            </button>
+          </div>
+        `
+            : `
+          <div class="px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--card)] transition">
+            <div class="flex items-center gap-2.5 flex-1 min-w-0">
+              <svg class="w-4 h-4 text-[var(--muted-foreground)] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+              <span class="text-xs truncate">${escapeHtml(item.name)}</span>
+              ${item.size ? `<span class="text-xs text-[var(--muted-foreground)] shrink-0">${formatBytes(item.size)}</span>` : ''}
+            </div>
+            <button data-drive-import-file="${escapeHtml(item.id)}" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer shrink-0">
+              Importar
+            </button>
+          </div>
+        `
+        )
+        .join('');
+
+      listEl.querySelectorAll('[data-drive-open-folder]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          renderDriveFolder(btn.dataset.driveOpenFolder, btn.dataset.driveName);
+        });
+      });
+
+      listEl.querySelectorAll('[data-drive-import-folder]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          importDriveFolderRecursive(btn.dataset.driveImportFolder, btn.dataset.driveName);
+        });
+      });
+
+      listEl.querySelectorAll('[data-drive-import-file]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const item = items.find((x) => x.id === btn.dataset.driveImportFile);
+          if (!item) return;
+          closeImportModal();
+          setImportProgress(true, `Baixando ${item.name} do Google Drive...`, 15);
+          try {
+            const pathPrefix = driveState.breadcrumbs.map((b) => b.name).join('/');
+            const entry = await downloadDriveFileAsEntry(
+              { ...item, relativePath: pathPrefix ? `${pathPrefix}/${item.name}` : item.name },
+              { apiKey: driveState.activeApiKey }
+            );
+            await importComicFiles([entry]);
+          } catch (err) {
+            setImportProgress(false);
+            showToast(`Erro no Google Drive: ${err.message}`, 4500);
+          }
+        });
+      });
+    } catch (err) {
+      listEl.innerHTML = `<div class="p-5 text-xs text-[var(--error)]">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function importDriveFolderRecursive(folderId, folderName) {
+    closeImportModal();
+    setImportProgress(true, `Buscando HQs em "${folderName}" e todas as subpastas no Google Drive...`, 5);
+    try {
+      const files = await collectDriveFolderFilesRecursive(folderId, folderName, {
+        apiKey: driveState.activeApiKey,
+        onProgress: ({ foldersVisited, filesFound, currentPath }) => {
+          setImportProgress(
+            true,
+            `Escaneando Google Drive: ${foldersVisited} pastas, ${filesFound} HQs encontradas (${currentPath})...`,
+            12
+          );
+        }
+      });
+
+      if (files.length === 0) {
+        setImportProgress(false);
+        showToast(`Nenhuma HQ (.CBR, .CBZ, .PDF ou imagens) encontrada em "${folderName}".`, 5000);
+        return;
+      }
+
+      const downloaded = [];
+      for (let i = 0; i < files.length; i++) {
+        setImportProgress(
+          true,
+          `Baixando do Drive (${i + 1}/${files.length}): ${files[i].name}...`,
+          15 + (i / files.length) * 55
+        );
+        try {
+          const entry = await downloadDriveFileAsEntry(files[i], { apiKey: driveState.activeApiKey });
+          downloaded.push(entry);
+        } catch (err) {
+          console.error('Erro ao baixar do Drive:', files[i].name, err);
+        }
+      }
+
+      if (downloaded.length > 0) {
+        await importComicFiles(downloaded);
+      } else {
+        setImportProgress(false);
+        showToast('Não foi possível baixar os arquivos do Google Drive.', 4500);
+      }
+    } catch (err) {
+      setImportProgress(false);
+      showToast(`Erro ao ler pasta do Google Drive: ${err.message}`, 5000);
+    }
+  }
+
+  document.getElementById('gdriveConnectBtn')?.addEventListener('click', async () => {
+    const clientId = gdriveClientInput.value.trim();
+    saveDriveConfig({ clientId, apiKey: gdriveApiKeyInput.value.trim() });
+    try {
+      await signInWithGoogleDrive(clientId);
+      driveState.activeApiKey = '';
+      document.getElementById('gdriveSignOutBtn').classList.remove('hidden');
+      showToast('Google Drive conectado! Navegue pelas suas pastas.');
+      renderDriveFolder('root', 'Meu Drive', { resetTrail: true });
+    } catch (err) {
+      showToast(`Erro ao conectar Google Drive: ${err.message}`, 5000);
+    }
+  });
+
+  document.getElementById('gdriveSignOutBtn')?.addEventListener('click', () => {
+    signOutDrive();
+    document.getElementById('gdriveSignOutBtn').classList.add('hidden');
+    document.getElementById('gdriveExplorer').classList.add('hidden');
+    showToast('Conta Google Drive desconectada.');
+  });
+
+  document.getElementById('gdriveOpenLinkBtn')?.addEventListener('click', () => {
+    const linkVal = document.getElementById('gdriveFolderLinkInput').value.trim();
+    const apiKey = gdriveApiKeyInput.value.trim();
+    saveDriveConfig({ clientId: gdriveClientInput.value.trim(), apiKey });
+    const folderId = extractDriveFolderId(linkVal);
+    if (!folderId) {
+      showToast('Cole um link válido de pasta do Google Drive (ex.: drive.google.com/drive/folders/...).', 4500);
+      return;
+    }
+    driveState.activeApiKey = isDriveSignedIn() ? '' : apiKey;
+    renderDriveFolder(folderId, 'Pasta do Drive', { resetTrail: true });
+  });
+
+  document.getElementById('gdriveRootBtn')?.addEventListener('click', () => {
+    renderDriveFolder('root', 'Meu Drive', { resetTrail: true });
+  });
+  document.getElementById('gdriveSharedBtn')?.addEventListener('click', () => {
+    renderDriveFolder('shared', 'Compartilhados', { sharedWithMe: true, resetTrail: true });
+  });
+  document.getElementById('gdriveImportCurrentFolderBtn')?.addEventListener('click', () => {
+    if (driveState.sharedWithMe) {
+      showToast('Abra uma pasta específica dentro de Compartilhados antes de importar.', 4000);
+      return;
+    }
+    importDriveFolderRecursive(driveState.currentFolderId, driveState.currentFolderName);
+  });
+
+  // Recursive Drag & Drop anywhere (supports dropping nested folders!)
   let dragDepth = 0;
   const dropOverlay = document.getElementById('dropOverlay');
   window.addEventListener('dragenter', (e) => {
@@ -2547,12 +2976,20 @@ function bindGlobalEvents() {
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) dropOverlay.classList.remove('drop-active');
   });
-  window.addEventListener('drop', (e) => {
+  window.addEventListener('drop', async (e) => {
     e.preventDefault();
     dragDepth = 0;
     dropOverlay.classList.remove('drop-active');
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-      importComicFiles(e.dataTransfer.files);
+    if (!e.dataTransfer) return;
+    setImportProgress(true, 'Escaneando pastas arrastadas...', 5);
+    const collected = await collectFilesFromDataTransfer(e.dataTransfer, (count, path) => {
+      setImportProgress(true, `Escaneando subpastas... (${count} arquivos encontrados) — ${path}`, 15);
+    });
+    if (collected.length > 0) {
+      await importComicFiles(collected);
+    } else {
+      setImportProgress(false);
+      showToast('Nenhum arquivo encontrado na pasta arrastada.', 4000);
     }
   });
 
